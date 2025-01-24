@@ -1,0 +1,62 @@
+name: C++ CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      # Checkout repository
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      # Set up Python and create virtual environment
+      - name: Set up Python environment
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.x'
+
+      - name: Create and activate virtual environment
+        run: |
+          python -m venv venv
+          source venv/bin/activate
+          pip install flask
+
+      - name: Run test server
+        run: |
+          source venv/bin/activate
+          nohup python ./tests/testserver.py &
+
+      # Install dependencies
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake libpoco-dev libcurl4-openssl-dev
+          sudo apt-get install -y g++ clang clang-format clang-tidy libgtest-dev
+
+      # Download nlohmann/json
+      - name: Download nlohmann/json
+        run: |
+          mkdir -p include/nlohmann
+          curl -L https://github.com/nlohmann/json/releases/latest/download/json.hpp -o include/nlohmann/json.hpp
+
+      # Build the project
+      - name: Configure and build
+        run: |
+          mkdir -p build
+          cd build
+          cmake -G Ninja ..
+          ninja
+
+      # Run tests
+      - name: Run tests
+        run: |
+          cd build
+          ctest --output-on-failure
