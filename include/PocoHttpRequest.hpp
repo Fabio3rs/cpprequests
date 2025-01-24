@@ -100,6 +100,8 @@ class PocoHttpRequest {
     auto sendRequest(Fun convertRet, const std::string &method,
                      const std::string &url, Args &&...args)
         -> decltype(convertRet(*this, "responseBody", 0)) {
+        responseBody.clear();
+        response.clear();
         PocoRequestArgs::Form *form = nullptr;
         PocoRequestArgs::Files *files = nullptr;
 
