@@ -1,4 +1,5 @@
 #pragma once
+#include <Poco/Timespan.h>
 #include <memory>
 #include <tuple>
 #include <type_traits>
@@ -16,6 +17,7 @@
 #include <Poco/Net/HTTPClientSession.h>
 #include <Poco/Net/HTTPRequest.h>
 #include <Poco/Net/HTTPResponse.h>
+#include <Poco/Net/HTTPSClientSession.h>
 #include <Poco/Net/PartHandler.h>
 #include <Poco/Net/PartSource.h>
 #include <Poco/StreamCopier.h>
@@ -83,7 +85,11 @@ class PocoHttpRequest {
     }
 
     PocoHttpRequest &setTimeout(long seconds) {
-        session.setTimeout(Poco::Timespan(seconds, 0));
+        timeout = Poco::Timespan(seconds, 0);
+
+        if (session) {
+            session->setTimeout(timeout);
+        }
         return *this;
     }
 
@@ -114,8 +120,20 @@ class PocoHttpRequest {
         }
 
         Poco::URI uri(url);
-        session.setHost(uri.getHost());
-        session.setPort(uri.getPort());
+
+        if (!session || (uri.getHost() != session->getHost() ||
+                         uri.getPort() != session->getPort())) {
+            if (uri.getScheme() == "https") {
+                session = std::make_unique<Poco::Net::HTTPSClientSession>();
+            } else {
+                session = std::make_unique<Poco::Net::HTTPClientSession>();
+            }
+        }
+
+        session->setTimeout(timeout);
+
+        session->setHost(uri.getHost());
+        session->setPort(uri.getPort());
 
         request.setURI(uri.getPathAndQuery());
         request.setMethod(method);
@@ -125,12 +143,12 @@ class PocoHttpRequest {
         (args(*this), ...);
 
         try {
-            std::ostream &os = session.sendRequest(request);
+            std::ostream &os = session->sendRequest(request);
 
             (args(*this, os), ...);
 
             response.clear();
-            std::istream &is = session.receiveResponse(response);
+            std::istream &is = session->receiveResponse(response);
 
             responseCode = response.getStatus();
 
@@ -218,10 +236,11 @@ class PocoHttpRequest {
                            std::forward<Args>(args)...);
     }
 
-    Poco::Net::HTTPClientSession session;
+    std::unique_ptr<Poco::Net::HTTPClientSession> session;
     Poco::Net::HTTPRequest request;
     Poco::Net::HTTPResponse response;
     std::string responseBody;
+    Poco::Timespan timeout{0};
 
     int responseCode = 0;
 };
@@ -438,6 +457,44 @@ struct Timeout {
 #endif
 
     Timeout(long timeout) : timeout(timeout) {}
+};
+
+struct KeepAlive {
+    KeepAlive() = default;
+
+    KeepAlive(long idle, long interval)
+        : keepIdle(idle, 0), keepInterval(interval, 0) {}
+
+#if __cplusplus >= 201703L
+    KeepAlive(std::chrono::seconds idle, std::chrono::seconds interval)
+        : keepIdle(idle.count()), keepInterval(interval.count()) {}
+#endif
+
+    void operator()(PocoHttpRequest &request) const {
+        // Set Keep-Alive headers
+        request.request.set("Connection", "keep-alive");
+
+        if (request.session) {
+            request.session->setKeepAlive(true);
+        }
+
+        // Note: If you need to configure socket options for keep-alive,
+        // it must be done at the socket level:
+        if (request.session) {
+            auto socket = dynamic_cast<Poco::Net::StreamSocket *>(
+                &request.session->socket());
+            if (socket) {
+                Poco::Net::SocketImpl *impl = socket->impl();
+                impl->setOption(IPPROTO_TCP, TCP_KEEPIDLE, keepIdle);
+                impl->setOption(IPPROTO_TCP, TCP_KEEPINTVL, keepInterval);
+            }
+        }
+    }
+
+    Poco::Timespan keepIdle{80L,
+                            0}; // Default time before sending keep-alive probes
+    Poco::Timespan keepInterval{
+        60L, 0}; // Default interval between keep-alive probes
 };
 
 } // namespace PocoRequestArgs

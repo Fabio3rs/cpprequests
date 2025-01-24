@@ -75,6 +75,10 @@ class CurlHttpRequest {
     }
 #endif
 
+    void setCurlOption(CURLoption option, long value) {
+        curl_easy_setopt(curl, option, value);
+    }
+
     CurlHttpRequest &setVerifySsl(bool verify);
     const std::string &sendCustomRequest(const std::string &method,
                                          const std::string &url,
@@ -283,6 +287,34 @@ struct Timeout {
 #endif
 
     Timeout(long timeout) : timeout(timeout) {}
+};
+
+struct KeepAlive {
+    void operator()(CurlHttpRequest &request) const {
+        request.setHeader("Connection", "keep-alive");
+        request.setCurlOption(CURLOPT_FRESH_CONNECT, 0L);
+        request.setCurlOption(CURLOPT_FORBID_REUSE, 0L);
+        request.setCurlOption(CURLOPT_TCP_KEEPALIVE, 1L);
+        request.setCurlOption(
+            CURLOPT_TCP_KEEPIDLE,
+            keepIdle); // Time before sending keep-alive probes
+        request.setCurlOption(
+            CURLOPT_TCP_KEEPINTVL,
+            keepInterval); // Interval between keep-alive probes
+    }
+
+    long keepIdle{120L};    // Default value in seconds
+    long keepInterval{60L}; // Default value in seconds
+
+    KeepAlive() = default;
+
+    KeepAlive(long idle, long interval)
+        : keepIdle(idle), keepInterval(interval) {}
+
+#if __cplusplus >= 201703L
+    KeepAlive(std::chrono::seconds idle, std::chrono::seconds interval)
+        : keepIdle(idle.count()), keepInterval(interval.count()) {}
+#endif
 };
 
 struct VerifySsl {
