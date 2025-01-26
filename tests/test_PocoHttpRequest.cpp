@@ -2,7 +2,6 @@
 #include <Poco/Net/HTMLForm.h>
 #include <gtest/gtest.h>
 
-// Define a test fixture if needed
 class PocoHttpRequestTest : public ::testing::Test {
   protected:
     PocoHttpRequest request;

@@ -47,40 +47,6 @@ CurlHttpRequest &CurlHttpRequest::setVerifySsl(bool verify) {
     return *this;
 }
 
-const std::string &CurlHttpRequest::sendCustomRequest(
-    const std::string &method, const std::string &url, const std::string &body,
-    const std::string &contentType) {
-    responseBody.clear();
-    responseHeaders.clear();
-    responseCode = 0;
-
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, this->headers);
-
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBody);
-    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerCallback);
-    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &responseHeaders);
-
-    if (!body.empty()) {
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, body.size());
-        if (!contentType.empty()) {
-            setHeader("Content-Type", contentType);
-        }
-    }
-
-    CURLcode res = curl_easy_perform(curl);
-    if (res != CURLE_OK) {
-        throw std::runtime_error("cURL error: " +
-                                 std::string(curl_easy_strerror(res)));
-    }
-
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &responseCode);
-    return responseBody;
-}
-
 size_t CurlHttpRequest::writeCallback(char *buffer, size_t size, size_t nmemb,
                                       void *userdata) {
     std::string *response = static_cast<std::string *>(userdata);

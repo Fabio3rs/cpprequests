@@ -1,7 +1,6 @@
 #include "CurlHttpRequest.hpp"
 #include <gtest/gtest.h>
 
-// Define a test fixture if needed
 class CurlHttpRequestTest : public ::testing::Test {
   protected:
     CurlHttpRequest request;
@@ -18,7 +17,7 @@ TEST_F(CurlHttpRequestTest, GetRequest) {
 
 // POST Request with JSON Data
 TEST_F(CurlHttpRequestTest, PostRequestJson) {
-    using namespace RequestArgs;
+    using namespace CurlRequestArgs;
     const std::string url = "http://localhost:5000/post";
     nlohmann::json jsonData = {{"key", "value"}};
     request.post(url, Json(jsonData));
@@ -30,7 +29,7 @@ TEST_F(CurlHttpRequestTest, PostRequestJson) {
 
 // PUT Request with Raw Data
 TEST_F(CurlHttpRequestTest, PutRequestRawData) {
-    using namespace RequestArgs;
+    using namespace CurlRequestArgs;
     const std::string url = "http://localhost:5000/put";
     std::string raw_data = "This is raw data";
     request.put(url, RawData{raw_data, "text/plain"});
@@ -44,7 +43,7 @@ TEST_F(CurlHttpRequestTest, PutRequestRawData) {
 TEST_F(CurlHttpRequestTest, PatchRequestFormData) {
     const std::string url = "http://localhost:5000/patch";
     std::string form_data = "key=value";
-    request.patch(url, RequestArgs::Form(form_data));
+    request.patch(url, CurlRequestArgs::Form(form_data));
     EXPECT_EQ(request.getResponseCode(), 200);
     const auto response = request.getResponseJson();
     EXPECT_EQ(response["method"].get<std::string>(), "PATCH");
@@ -54,7 +53,7 @@ TEST_F(CurlHttpRequestTest, PatchRequestFormData) {
 // DELETE Request Test
 TEST_F(CurlHttpRequestTest, DeleteRequest) {
     const std::string url = "http://localhost:5000/delete";
-    using namespace RequestArgs;
+    using namespace CurlRequestArgs;
     const auto response = request.delete_(ResponseJson(), url);
     EXPECT_EQ(request.getResponseCode(), 200);
     EXPECT_EQ(response["method"].get<std::string>(), "DELETE");
@@ -62,7 +61,7 @@ TEST_F(CurlHttpRequestTest, DeleteRequest) {
 
 // Header Test
 TEST_F(CurlHttpRequestTest, CustomHeaders) {
-    using namespace RequestArgs;
+    using namespace CurlRequestArgs;
     const std::string url = "http://localhost:5000/get";
     const auto response = request.get(
         ResponseJson(), url, Headers{{{"X-Test-Header", "TestValue"}}});
@@ -80,7 +79,7 @@ TEST_F(CurlHttpRequestTest, TimeoutSetting) {
 
 // File Upload Test
 TEST_F(CurlHttpRequestTest, FileUpload) {
-    using namespace RequestArgs;
+    using namespace CurlRequestArgs;
     const std::string url = "http://localhost:5000/post";
     Files::File file = {"testserver.py", CURSOURCEDIR "/testserver.py"};
     request.post(url, Files{{file}});

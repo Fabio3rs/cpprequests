@@ -3,6 +3,14 @@
 A C++ HTTP client library providing both Poco and cURL implementations for making various types of HTTP requests. Supports JSON handling, form data, file uploads, custom headers, and timeouts.
 Inspired by [requests](https://docs.python-requests.org/en/master/) library in Python.
 
+***Note**: This library is a work in progress and may not be suitable for production use.*
+***Note**: The API is subject to change.*
+
+## Contributions
+
+Contributions are welcome! If you have suggestions for improvements or new features, feel free to open an issue or submit a pull request. Please ensure that your code adheres to the project's coding standards and includes appropriate tests.
+I am adding new features and improvements as I find time, but I would appreciate any help in making this library more useful.
+
 ## Features
 
 - **Multiple Backends**: Choose between Poco or cURL implementations
@@ -21,14 +29,14 @@ Inspired by [requests](https://docs.python-requests.org/en/master/) library in P
 ## Installation
 
 1. **Dependencies**:
-   - Poco Libraries (Net and Foundation)
+   - Poco Libraries (Foundation, Net, NetSSL, JSON)
    - cURL library
    - nlohmann/json for JSON handling
    - Google Test (for tests)
 
 2. **Include in your project**:
    - Add the header files (`PocoHttpRequest.hpp`, `CurlHttpRequest.hpp`) to your include path
-   - Link with required libraries (PocoNet, PocoFoundation, curl)
+   - Link with required libraries (PocoJSON, PocoNetSSL, PocoNet, PocoFoundation, curl)
 
 ## Usage Examples
 

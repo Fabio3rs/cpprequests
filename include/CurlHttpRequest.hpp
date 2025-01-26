@@ -80,10 +80,6 @@ class CurlHttpRequest {
     }
 
     CurlHttpRequest &setVerifySsl(bool verify);
-    const std::string &sendCustomRequest(const std::string &method,
-                                         const std::string &url,
-                                         const std::string &body = "",
-                                         const std::string &contentType = "");
 
     template <typename... Args>
     const std::string &sendRequest(const std::string &method,
@@ -200,7 +196,7 @@ class CurlHttpRequest {
     curl_mime *mime = nullptr;
 };
 
-namespace RequestArgs {
+namespace CurlRequestArgs {
 
 struct ResponseJson {
 #ifdef CPPREQUEST_ENABLE_NLOHMANN_JSON
@@ -399,6 +395,6 @@ struct Params {
     std::map<std::string, std::string> params;
 };
 
-} // namespace RequestArgs
+} // namespace CurlRequestArgs
 
 #endif // CURLHTTPREQUEST_HPP
