@@ -35,9 +35,21 @@ endif()
 find_library(CURL_LIBRARY curl)
 find_package(Poco COMPONENTS Crypto JSON Redis Net NetSSL)
 
-# if include/nlohmann/json.hpp exists, enable it
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/nlohmann/json.hpp")
+# Try to find nlohmann_json package first (for system installations)
+find_package(nlohmann_json QUIET)
+
+if(nlohmann_json_FOUND)
+    message(STATUS "Found nlohmann_json package")
     add_definitions(-DCPPREQUEST_ENABLE_NLOHMANN_JSON)
+    set(NLOHMANN_JSON_AVAILABLE TRUE)
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/nlohmann/json.hpp")
+    # Fallback: if include/nlohmann/json.hpp exists locally, enable it
+    message(STATUS "Found local nlohmann/json.hpp")
+    add_definitions(-DCPPREQUEST_ENABLE_NLOHMANN_JSON)
+    set(NLOHMANN_JSON_AVAILABLE TRUE)
+else()
+    message(STATUS "nlohmann_json not found - JSON functionality will be disabled")
+    set(NLOHMANN_JSON_AVAILABLE FALSE)
 endif()
 
 if(ENABLE_SANITIZERS)
@@ -76,9 +88,21 @@ message(STATUS "Sources: ${SOURCES}")
 
 add_library(CppRequests_lib STATIC ${SOURCES})
 
+# Link optional nlohmann_json to the library if available
+if(nlohmann_json_FOUND)
+    target_link_libraries(CppRequests_lib PRIVATE nlohmann_json::nlohmann_json)
+endif()
+
 # Add executable
 add_executable(CppRequests "src/main.cpp")
-target_link_libraries(CppRequests CppRequests_lib ${CURL_LIBRARY} ${Poco_LIBRARIES})
+
+# Link libraries including optional nlohmann_json
+set(LINK_LIBRARIES CppRequests_lib ${CURL_LIBRARY} ${Poco_LIBRARIES})
+if(nlohmann_json_FOUND)
+    list(APPEND LINK_LIBRARIES nlohmann_json::nlohmann_json)
+endif()
+
+target_link_libraries(CppRequests ${LINK_LIBRARIES})
 
 if(ENABLE_TESTS)
     add_subdirectory(tests)
