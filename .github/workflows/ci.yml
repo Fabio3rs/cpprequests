@@ -39,13 +39,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build cmake libpoco-dev libcurl4-openssl-dev
-          sudo apt-get install -y g++ clang clang-format clang-tidy libgtest-dev
-
-      # Download nlohmann/json
-      - name: Download nlohmann/json
-        run: |
-          mkdir -p include/nlohmann
-          curl -L https://github.com/nlohmann/json/releases/latest/download/json.hpp -o include/nlohmann/json.hpp
+          sudo apt-get install -y g++ clang clang-format clang-tidy libgtest-dev nlohmann-json3-dev
 
       # Build the project
       - name: Configure and build
