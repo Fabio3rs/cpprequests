@@ -64,14 +64,27 @@ makeFileWriter(const std::filesystem::path &path) {
 }
 
 inline bool isEventStreamContentType(std::string_view contentType) {
+    const std::size_t semi = contentType.find(';');
+    if (semi != std::string_view::npos) {
+        contentType = contentType.substr(0, semi);
+    }
+    while (!contentType.empty() &&
+           std::isspace(static_cast<unsigned char>(contentType.front()))) {
+        contentType.remove_prefix(1);
+    }
+    while (!contentType.empty() &&
+           std::isspace(static_cast<unsigned char>(contentType.back()))) {
+        contentType.remove_suffix(1);
+    }
     constexpr std::string_view target = "text/event-stream";
-    auto it =
-        std::search(contentType.begin(), contentType.end(), target.begin(),
-                    target.end(), [](char a, char b) {
-                        return std::tolower(static_cast<unsigned char>(a)) ==
-                               std::tolower(static_cast<unsigned char>(b));
-                    });
-    return it != contentType.end();
+    if (contentType.size() != target.size()) {
+        return false;
+    }
+    return std::equal(contentType.begin(), contentType.end(), target.begin(),
+                      [](char a, char b) {
+                          return std::tolower(static_cast<unsigned char>(a)) ==
+                                 std::tolower(static_cast<unsigned char>(b));
+                      });
 }
 } // namespace RequestDetail
 

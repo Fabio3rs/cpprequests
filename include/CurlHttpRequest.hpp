@@ -288,6 +288,7 @@ class CurlHttpRequest {
         resp.status = responseCode;
         resp.text = responseBody;
         resp.headers = responseHeaders;
+        resp.stoppedByCallback = stoppedByCallback;
         return resp;
     }
 
@@ -329,10 +330,10 @@ class CurlHttpRequest {
         responseBody.clear();
         responseHeaders.clear();
         responseCode = 0;
+        stoppedByCallback = false;
 
         int attempts = 0;
         CURLcode res = CURLE_OK;
-        bool stoppedByCallback = false;
 
         do {
             if (attempts > 0 && logger) {
@@ -606,6 +607,7 @@ class CurlHttpRequest {
     std::string responseBody;
     std::map<std::string, std::string> responseHeaders;
     int responseCode{0};
+    bool stoppedByCallback{false};
     std::vector<std::pair<std::string, std::string>> defaultHeaders;
     CurlSlist *activeHeaders{nullptr};
     TransferContext *activeTransfer{nullptr};

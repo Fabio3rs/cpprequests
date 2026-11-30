@@ -195,7 +195,6 @@ class SseParser {
                     throw std::runtime_error("SSE buffer limit exceeded");
                 }
                 lastEventId_.assign(value);
-                current_.id = lastEventId_;
             }
         } else if (field == "retry") {
             if (!value.empty() &&

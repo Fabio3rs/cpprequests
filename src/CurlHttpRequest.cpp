@@ -31,6 +31,7 @@ CurlHttpRequest::CurlHttpRequest(CurlHttpRequest &&other) noexcept
     : curl(std::move(other.curl)), responseBody(std::move(other.responseBody)),
       responseHeaders(std::move(other.responseHeaders)),
       responseCode(other.responseCode),
+      stoppedByCallback(other.stoppedByCallback),
       defaultHeaders(std::move(other.defaultHeaders)), activeHeaders(nullptr),
       activeTransfer(nullptr), mime(std::move(other.mime)),
       currentUrl(std::move(other.currentUrl)), logger(std::move(other.logger)),
@@ -38,6 +39,7 @@ CurlHttpRequest::CurlHttpRequest(CurlHttpRequest &&other) noexcept
       followRedirects(other.followRedirects), maxRedirects(other.maxRedirects),
       verifySsl(other.verifySsl), defaultTimeout(other.defaultTimeout) {
     other.responseCode = 0;
+    other.stoppedByCallback = false;
 }
 
 CurlHttpRequest &CurlHttpRequest::operator=(CurlHttpRequest &&other) noexcept {
@@ -46,6 +48,7 @@ CurlHttpRequest &CurlHttpRequest::operator=(CurlHttpRequest &&other) noexcept {
         responseBody = std::move(other.responseBody);
         responseHeaders = std::move(other.responseHeaders);
         responseCode = other.responseCode;
+        stoppedByCallback = other.stoppedByCallback;
         defaultHeaders = std::move(other.defaultHeaders);
         activeHeaders = nullptr;
         activeTransfer = nullptr;
@@ -60,6 +63,7 @@ CurlHttpRequest &CurlHttpRequest::operator=(CurlHttpRequest &&other) noexcept {
         defaultTimeout = other.defaultTimeout;
 
         other.responseCode = 0;
+        other.stoppedByCallback = false;
     }
     return *this;
 }

@@ -136,7 +136,11 @@ class PocoHttpRequest {
         }
         Poco::Timespan ts(static_cast<Poco::Timespan::TimeDiff>(ms.count()) *
                           Poco::Timespan::MILLISECONDS);
-        requestConnectTimeout = ts;
+        if (!inRequest) {
+            defaultConnectTimeout = ts;
+        } else {
+            requestConnectTimeout = ts;
+        }
         return *this;
     }
 
@@ -239,8 +243,8 @@ class PocoHttpRequest {
 
             const Poco::Timespan sendRecvTimeout =
                 requestTimeout.value_or(timeout);
-            const Poco::Timespan connTimeout =
-                requestConnectTimeout.value_or(sendRecvTimeout);
+            const Poco::Timespan connTimeout = requestConnectTimeout.value_or(
+                defaultConnectTimeout.value_or(sendRecvTimeout));
             session->setTimeout(connTimeout, sendRecvTimeout, sendRecvTimeout);
 
             try {
@@ -289,6 +293,8 @@ class PocoHttpRequest {
                                 buf.data(), static_cast<std::size_t>(n))) ==
                                 StreamControl::Stop) {
                             stoppedByCallback = true;
+                            session.reset();
+                            sessionScheme.clear();
                             break;
                         }
                     }
@@ -299,8 +305,14 @@ class PocoHttpRequest {
                     }
                 }
             } catch (const Poco::Exception &ex) {
+                session.reset();
+                sessionScheme.clear();
                 throw std::runtime_error("Poco HTTP error: " +
                                          ex.displayText());
+            } catch (...) {
+                session.reset();
+                sessionScheme.clear();
+                throw;
             }
 
             const bool isRedirect = responseCode >= 300 && responseCode < 400 &&
@@ -426,6 +438,7 @@ class PocoHttpRequest {
     std::multimap<std::string, std::string> defaultHeaders;
     Poco::Timespan timeout{60, 0};
     Poco::Timespan defaultTimeout{60, 0};
+    std::optional<Poco::Timespan> defaultConnectTimeout;
     std::optional<Poco::Timespan> requestTimeout;
     std::optional<Poco::Timespan> requestConnectTimeout;
     bool hasDefaultTimeout = false;

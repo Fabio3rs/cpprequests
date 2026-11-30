@@ -510,11 +510,26 @@ TEST(StabilizationUnit, SseParserEdgeCasesAndDefaults) {
     EXPECT_TRUE(events.empty());
     ASSERT_TRUE(parser.retryMs().has_value());
     EXPECT_EQ(*parser.retryMs(), 3000);
+
+    // Content-Type media-type matching must be exact (not substring)
+    EXPECT_TRUE(RequestDetail::isEventStreamContentType("text/event-stream"));
+    EXPECT_TRUE(RequestDetail::isEventStreamContentType(
+        " Text/Event-Stream ; charset=utf-8"));
+    EXPECT_FALSE(
+        RequestDetail::isEventStreamContentType("text/event-stream-invalid"));
+    EXPECT_FALSE(RequestDetail::isEventStreamContentType(
+        "application/json; note=text/event-stream"));
 }
 
 TEST(StabilizationHttp, CurlStoppedByCallbackIdleZeroAndSseContentType) {
     using namespace CurlRequestArgs;
     CurlHttpRequest req;
+
+    req.get("http://127.0.0.1:5000/stream",
+            OnData{[](std::string_view) { return StreamControl::Stop; }});
+    const auto legacyStoppedResp = req.getResponse();
+    EXPECT_EQ(legacyStoppedResp.status, 200);
+    EXPECT_TRUE(legacyStoppedResp.stoppedByCallback);
 
     const auto stoppedResp = req.request(
         "GET", "http://127.0.0.1:5000/stream",
@@ -536,6 +551,7 @@ TEST(StabilizationHttp, CurlStoppedByCallbackIdleZeroAndSseContentType) {
     std::vector<SseEvent> events;
     const auto jsonResp =
         req.request("GET", "http://127.0.0.1:5000/get",
+                    Timeout{std::chrono::milliseconds(1500)},
                     OnSse{[&](const SseEvent &ev) { events.push_back(ev); }});
     EXPECT_EQ(jsonResp.status, 200);
     EXPECT_TRUE(events.empty());
@@ -570,17 +586,59 @@ TEST(StabilizationHttp, PocoStreamingLatencyTimeoutIsolationAndSseContentType) {
                              Timeout{std::chrono::milliseconds(200)}),
                  std::runtime_error);
 
+    // Slow stream (> 200ms) must succeed without temporary timeout leaking
+    std::string afterTimeout;
+    const auto slowOkResp = req.request(
+        "GET", "http://127.0.0.1:5000/idle_stream?chunks=2&delay=0.4",
+        OnData{[&](std::string_view chunk) { afterTimeout.append(chunk); }});
+    EXPECT_EQ(slowOkResp.status, 200);
+    EXPECT_EQ(afterTimeout, "chunk-0\nchunk-1\n");
+
     // Order of ConnectTimeout and Timeout must not clobber each other
-    const auto orderedResp =
+    const auto orderedResp1 =
         req.request("GET", "http://127.0.0.1:5000/get",
                     ConnectTimeout{std::chrono::milliseconds(500)},
                     Timeout{std::chrono::milliseconds(2000)});
-    EXPECT_EQ(orderedResp.status, 200);
+    EXPECT_EQ(orderedResp1.status, 200);
+
+    const auto orderedResp2 =
+        req.request("GET", "http://127.0.0.1:5000/get",
+                    Timeout{std::chrono::milliseconds(2000)},
+                    ConnectTimeout{std::chrono::milliseconds(500)});
+    EXPECT_EQ(orderedResp2.status, 200);
+
+    // Persistent setConnectTimeout survives across requests
+    req.setConnectTimeout(std::chrono::milliseconds(500));
+    EXPECT_EQ(req.request("GET", "http://127.0.0.1:5000/get").status, 200);
+
+    // Session reuse after StreamControl::Stop and callback throw
+    const auto stoppedPocoResp = req.request(
+        "GET", "http://127.0.0.1:5000/stream",
+        Timeout{std::chrono::milliseconds(1500)},
+        OnData{[](std::string_view) { return StreamControl::Stop; }});
+    EXPECT_EQ(stoppedPocoResp.status, 200);
+    EXPECT_TRUE(stoppedPocoResp.stoppedByCallback);
+    EXPECT_EQ(req.request("GET", "http://127.0.0.1:5000/get",
+                          Timeout{std::chrono::milliseconds(1500)})
+                  .status,
+              200);
+
+    EXPECT_THROW(req.request("GET", "http://127.0.0.1:5000/stream",
+                             Timeout{std::chrono::milliseconds(1500)},
+                             OnData{[](std::string_view) {
+                                 throw std::runtime_error("poco-cb-throw");
+                             }}),
+                 std::runtime_error);
+    EXPECT_EQ(req.request("GET", "http://127.0.0.1:5000/get",
+                          Timeout{std::chrono::milliseconds(1500)})
+                  .status,
+              200);
 
     // 200 application/json should not be fed into OnSse
     std::vector<SseEvent> events;
     const auto jsonResp =
         req.request("GET", "http://127.0.0.1:5000/get",
+                    Timeout{std::chrono::milliseconds(1500)},
                     OnSse{[&](const SseEvent &ev) { events.push_back(ev); }});
     EXPECT_EQ(jsonResp.status, 200);
     EXPECT_TRUE(events.empty());
