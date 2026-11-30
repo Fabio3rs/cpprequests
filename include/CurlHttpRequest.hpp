@@ -332,6 +332,7 @@ class CurlHttpRequest {
 
         int attempts = 0;
         CURLcode res = CURLE_OK;
+        bool stoppedByCallback = false;
 
         do {
             if (attempts > 0 && logger) {
@@ -459,6 +460,7 @@ class CurlHttpRequest {
             }
 
             if (res == CURLE_OK || transfer.stoppedByCallback) {
+                stoppedByCallback = transfer.stoppedByCallback;
                 res = CURLE_OK;
                 break;
             }
@@ -488,6 +490,7 @@ class CurlHttpRequest {
         httpResponse.status = responseCode;
         httpResponse.text = responseBody;
         httpResponse.headers = responseHeaders;
+        httpResponse.stoppedByCallback = stoppedByCallback;
         return httpResponse;
     }
 
@@ -924,16 +927,33 @@ struct OnSse {
         requires std::invocable<Fn &, const SseEvent &>
     explicit OnSse(
         Fn fn, std::size_t maxBufferBytes = SseParser::defaultMaxBufferBytes)
-        : parser(std::make_shared<SseParser>(std::move(fn), maxBufferBytes)) {}
+        : maxBytes(maxBufferBytes) {
+        using Ret = std::invoke_result_t<Fn &, const SseEvent &>;
+        if constexpr (std::is_same_v<Ret, StreamControl>) {
+            callback = std::move(fn);
+        } else {
+            static_assert(std::is_void_v<Ret>,
+                          "OnSse callback must return void or StreamControl");
+            callback = [f = std::move(fn)](const SseEvent &ev) mutable {
+                f(ev);
+                return StreamControl::Continue;
+            };
+        }
+    }
 
     void operator()(CurlHttpRequest &request) const {
-        parser->reset();
         if (request.activeTransfer) {
-            auto p = parser;
+            auto p = std::make_shared<SseParser>(callback, maxBytes);
             auto *req = &request;
             request.activeTransfer->onData =
                 [p, req](std::string_view chunk) -> StreamControl {
-                if (req->getResponseCode() >= 400) {
+                const int status = req->getResponseCode();
+                const auto contentType = req->getResponseHeader("Content-Type");
+                const bool isSse =
+                    status >= 200 && status < 300 &&
+                    (!contentType.has_value() ||
+                     RequestDetail::isEventStreamContentType(*contentType));
+                if (!isSse) {
                     req->responseBody.append(chunk);
                     return StreamControl::Continue;
                 }
@@ -942,7 +962,8 @@ struct OnSse {
         }
     }
 
-    std::shared_ptr<SseParser> parser;
+    SseParser::EventCallback callback;
+    std::size_t maxBytes;
 };
 
 struct SaveToStream {

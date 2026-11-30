@@ -51,6 +51,9 @@ class SseParser {
         if (stopped_) {
             return StreamControl::Stop;
         }
+        if (chunk.empty()) {
+            return StreamControl::Continue;
+        }
 
         if (!bomChecked_) {
             chunk = consumeBom(chunk);
@@ -103,6 +106,7 @@ class SseParser {
         lineBuffer_.clear();
         current_ = SseEvent{};
         lastEventId_.clear();
+        retryMs_.reset();
         bomPrefix_.clear();
         bomChecked_ = false;
         pendingCr_ = false;
@@ -111,20 +115,22 @@ class SseParser {
     }
 
     const std::string &lastEventId() const noexcept { return lastEventId_; }
+    std::optional<long> retryMs() const noexcept { return retryMs_; }
 
   private:
     std::string_view consumeBom(std::string_view chunk) {
         static constexpr std::string_view bom = "\xEF\xBB\xBF";
         while (!chunk.empty() && bomPrefix_.size() < 3) {
-            bomPrefix_.push_back(chunk[0]);
-            chunk.remove_prefix(1);
-            if (bomPrefix_.back() != bom[bomPrefix_.size() - 1]) {
-                // Not a UTF-8 BOM; replay accumulated prefix into lineBuffer_
-                lineBuffer_.append(bomPrefix_);
-                bomPrefix_.clear();
+            if (chunk[0] != bom[bomPrefix_.size()]) {
+                if (!bomPrefix_.empty()) {
+                    appendToLineBuffer(bomPrefix_);
+                    bomPrefix_.clear();
+                }
                 bomChecked_ = true;
                 return chunk;
             }
+            bomPrefix_.push_back(chunk[0]);
+            chunk.remove_prefix(1);
         }
         if (bomPrefix_.size() == 3) {
             bomPrefix_.clear();
@@ -133,9 +139,13 @@ class SseParser {
         return chunk;
     }
 
+    std::size_t currentBufferedBytes() const noexcept {
+        return lineBuffer_.size() + current_.data.size() +
+               current_.event.size() + lastEventId_.size();
+    }
+
     void appendToLineBuffer(std::string_view piece) {
-        if (lineBuffer_.size() + current_.data.size() + piece.size() >
-            maxBufferBytes_) {
+        if (currentBufferedBytes() + piece.size() > maxBufferBytes_) {
             throw std::runtime_error("SSE buffer limit exceeded");
         }
         lineBuffer_.append(piece);
@@ -163,10 +173,13 @@ class SseParser {
         }
 
         if (field == "event") {
+            if (currentBufferedBytes() - current_.event.size() + value.size() >
+                maxBufferBytes_) {
+                throw std::runtime_error("SSE buffer limit exceeded");
+            }
             current_.event.assign(value);
         } else if (field == "data") {
-            if (lineBuffer_.size() + current_.data.size() + value.size() + 1 >
-                maxBufferBytes_) {
+            if (currentBufferedBytes() + value.size() + 1 > maxBufferBytes_) {
                 throw std::runtime_error("SSE buffer limit exceeded");
             }
             if (hasData_) {
@@ -176,6 +189,11 @@ class SseParser {
             hasData_ = true;
         } else if (field == "id") {
             if (value.find('\0') == std::string_view::npos) {
+                if (currentBufferedBytes() - lastEventId_.size() +
+                        value.size() >
+                    maxBufferBytes_) {
+                    throw std::runtime_error("SSE buffer limit exceeded");
+                }
                 lastEventId_.assign(value);
                 current_.id = lastEventId_;
             }
@@ -188,6 +206,7 @@ class SseParser {
                 const auto [ptr, ec] = std::from_chars(
                     value.data(), value.data() + value.size(), parsed);
                 if (ec == std::errc{} && ptr == value.data() + value.size()) {
+                    retryMs_ = parsed;
                     current_.retryMs = parsed;
                 }
             }
@@ -204,6 +223,9 @@ class SseParser {
         }
 
         current_.id = lastEventId_;
+        if (current_.event.empty()) {
+            current_.event = "message";
+        }
         SseEvent toEmit = std::move(current_);
         current_ = SseEvent{};
         hasData_ = false;
@@ -219,6 +241,7 @@ class SseParser {
     std::string lineBuffer_;
     SseEvent current_;
     std::string lastEventId_;
+    std::optional<long> retryMs_;
     std::string bomPrefix_;
     bool bomChecked_{false};
     bool pendingCr_{false};

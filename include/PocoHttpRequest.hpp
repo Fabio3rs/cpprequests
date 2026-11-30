@@ -87,6 +87,7 @@ class PocoHttpRequest {
         HttpResponse resp;
         resp.status = responseCode;
         resp.text = responseBody;
+        resp.stoppedByCallback = stoppedByCallback;
         for (const auto &header : response) {
             resp.headers.emplace(header.first, header.second);
         }
@@ -124,11 +125,8 @@ class PocoHttpRequest {
             defaultTimeout = ts;
             hasDefaultTimeout = true;
         }
+        requestTimeout = ts;
         timeout = ts;
-
-        if (session) {
-            session->setTimeout(timeout);
-        }
         return *this;
     }
 
@@ -138,11 +136,7 @@ class PocoHttpRequest {
         }
         Poco::Timespan ts(static_cast<Poco::Timespan::TimeDiff>(ms.count()) *
                           Poco::Timespan::MILLISECONDS);
-        if (session) {
-            const Poco::Timespan effective =
-                timeout != Poco::Timespan{0} ? timeout : session->getTimeout();
-            session->setTimeout(ts, effective, effective);
-        }
+        requestConnectTimeout = ts;
         return *this;
     }
 
@@ -215,32 +209,39 @@ class PocoHttpRequest {
 
             if (hasDefaultTimeout) {
                 timeout = defaultTimeout;
-                session->setTimeout(timeout);
             } else {
-                timeout = Poco::Timespan{0};
+                timeout = Poco::Timespan{60, 0};
             }
 
             httpRequest.setURI(uri.getPathAndQuery());
             httpRequest.setMethod(currentMethod);
 
             struct RequestScope {
-                bool &flag;
-                std::function<StreamControl(std::string_view)> &onData;
-                explicit RequestScope(
-                    bool &f, std::function<StreamControl(std::string_view)> &cb)
-                    : flag(f), onData(cb) {
-                    flag = true;
-                    onData = nullptr;
+                PocoHttpRequest &self;
+                explicit RequestScope(PocoHttpRequest &s) : self(s) {
+                    self.inRequest = true;
+                    self.activeOnData = nullptr;
+                    self.requestTimeout.reset();
+                    self.requestConnectTimeout.reset();
                 }
                 ~RequestScope() {
-                    flag = false;
-                    onData = nullptr;
+                    self.inRequest = false;
+                    self.activeOnData = nullptr;
+                    self.requestTimeout.reset();
+                    self.requestConnectTimeout.reset();
                 }
-            } scope{inRequest, activeOnData};
+            } scope{*this};
 
+            stoppedByCallback = false;
             setFilesAndForm(files, form);
 
             (args(*this), ...);
+
+            const Poco::Timespan sendRecvTimeout =
+                requestTimeout.value_or(timeout);
+            const Poco::Timespan connTimeout =
+                requestConnectTimeout.value_or(sendRecvTimeout);
+            session->setTimeout(connTimeout, sendRecvTimeout, sendRecvTimeout);
 
             try {
                 std::ostream &os = session->sendRequest(httpRequest);
@@ -259,14 +260,35 @@ class PocoHttpRequest {
 
                 if (activeOnData && !willRedirect) {
                     std::array<char, 8192> buf{};
-                    while (is.read(buf.data(), buf.size()) || is.gcount() > 0) {
-                        const auto n = static_cast<size_t>(is.gcount());
-                        if (n > 0 &&
-                            activeOnData(std::string_view(buf.data(), n)) ==
-                                StreamControl::Stop) {
-                            break;
+                    auto *sb = is.rdbuf();
+                    while (sb) {
+                        const std::streamsize avail = sb->in_avail();
+                        std::streamsize n = 0;
+                        if (avail > 0) {
+                            const auto toRead = std::min<std::streamsize>(
+                                avail,
+                                static_cast<std::streamsize>(buf.size()));
+                            n = sb->sgetn(buf.data(), toRead);
+                        } else {
+                            const int ch = sb->sbumpc();
+                            if (ch == std::char_traits<char>::eof()) {
+                                break;
+                            }
+                            buf[0] = static_cast<char>(ch);
+                            n = 1;
+                            const std::streamsize more = sb->in_avail();
+                            if (more > 0) {
+                                const auto toRead = std::min<std::streamsize>(
+                                    more, static_cast<std::streamsize>(
+                                              buf.size() - 1));
+                                n += sb->sgetn(buf.data() + 1, toRead);
+                            }
                         }
-                        if (!is) {
+                        if (n > 0 &&
+                            activeOnData(std::string_view(
+                                buf.data(), static_cast<std::size_t>(n))) ==
+                                StreamControl::Stop) {
+                            stoppedByCallback = true;
                             break;
                         }
                     }
@@ -402,11 +424,14 @@ class PocoHttpRequest {
     Poco::Net::HTTPResponse response;
     std::string responseBody;
     std::multimap<std::string, std::string> defaultHeaders;
-    Poco::Timespan timeout{0};
-    Poco::Timespan defaultTimeout{0};
+    Poco::Timespan timeout{60, 0};
+    Poco::Timespan defaultTimeout{60, 0};
+    std::optional<Poco::Timespan> requestTimeout;
+    std::optional<Poco::Timespan> requestConnectTimeout;
     bool hasDefaultTimeout = false;
     bool inRequest = false;
     bool filesHandledForm = false;
+    bool stoppedByCallback = false;
     std::function<StreamControl(std::string_view)> activeOnData;
 
     int responseCode = 0;
@@ -745,15 +770,31 @@ struct OnSse {
         requires std::invocable<Fn &, const SseEvent &>
     explicit OnSse(
         Fn fn, std::size_t maxBufferBytes = SseParser::defaultMaxBufferBytes)
-        : parser(std::make_shared<SseParser>(std::move(fn), maxBufferBytes)) {}
+        : maxBytes(maxBufferBytes) {
+        using Ret = std::invoke_result_t<Fn &, const SseEvent &>;
+        if constexpr (std::is_same_v<Ret, StreamControl>) {
+            callback = std::move(fn);
+        } else {
+            static_assert(std::is_void_v<Ret>,
+                          "OnSse callback must return void or StreamControl");
+            callback = [f = std::move(fn)](const SseEvent &ev) mutable {
+                f(ev);
+                return StreamControl::Continue;
+            };
+        }
+    }
 
     void operator()(PocoHttpRequest &request) const {
-        parser->reset();
-        auto p = parser;
+        auto p = std::make_shared<SseParser>(callback, maxBytes);
         auto *req = &request;
         request.activeOnData = [p,
                                 req](std::string_view chunk) -> StreamControl {
-            if (req->getResponseCode() >= 400) {
+            const int status = req->getResponseCode();
+            const bool isSse = status >= 200 && status < 300 &&
+                               (!req->response.has("Content-Type") ||
+                                RequestDetail::isEventStreamContentType(
+                                    req->response.get("Content-Type")));
+            if (!isSse) {
                 req->responseBody.append(chunk);
                 return StreamControl::Continue;
             }
@@ -764,7 +805,8 @@ struct OnSse {
     void operator()(PocoHttpRequest & /*unused*/,
                     std::ostream & /*unused*/) const {}
 
-    std::shared_ptr<SseParser> parser;
+    SseParser::EventCallback callback;
+    std::size_t maxBytes;
 };
 
 struct SaveToStream {

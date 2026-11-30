@@ -484,3 +484,105 @@ TEST(StabilizationHttp, PocoSaveToStreamAndSaveToFile) {
                     SaveToFile{"/nonexistent_dir_cpprequests/out.txt"}),
         std::runtime_error);
 }
+
+TEST(StabilizationUnit, SseParserEdgeCasesAndDefaults) {
+    std::vector<SseEvent> events;
+    SseParser parser([&](const SseEvent &ev) { events.push_back(ev); });
+
+    // Empty chunk after fragmented CR must not read out-of-bounds
+    EXPECT_EQ(parser.feed("data: first\r"), StreamControl::Continue);
+    EXPECT_EQ(parser.feed(""), StreamControl::Continue);
+    EXPECT_EQ(parser.feed("\n\n"), StreamControl::Continue);
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].event, "message");
+    EXPECT_EQ(events[0].data, "first");
+
+    // Leading empty line before BOM check completes
+    events.clear();
+    SseParser leadingNl([&](const SseEvent &ev) { events.push_back(ev); });
+    leadingNl.feed("\ndata: after-leading-nl\n\n");
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].data, "after-leading-nl");
+
+    // retry: without data: still updates parser retryMs()
+    events.clear();
+    parser.feed("retry: 3000\n\n");
+    EXPECT_TRUE(events.empty());
+    ASSERT_TRUE(parser.retryMs().has_value());
+    EXPECT_EQ(*parser.retryMs(), 3000);
+}
+
+TEST(StabilizationHttp, CurlStoppedByCallbackIdleZeroAndSseContentType) {
+    using namespace CurlRequestArgs;
+    CurlHttpRequest req;
+
+    const auto stoppedResp = req.request(
+        "GET", "http://127.0.0.1:5000/stream",
+        OnData{[](std::string_view) { return StreamControl::Stop; }});
+    EXPECT_EQ(stoppedResp.status, 200);
+    EXPECT_TRUE(stoppedResp.stoppedByCallback);
+
+    // IdleTimeout{0ms} disables idle timeout instead of timing out immediately
+    std::string collected;
+    const auto idleZeroResp = req.request(
+        "GET", "http://127.0.0.1:5000/idle_stream?chunks=2&delay=0.1",
+        IdleTimeout{std::chrono::milliseconds(0)},
+        OnData{[&](std::string_view chunk) { collected.append(chunk); }});
+    EXPECT_EQ(idleZeroResp.status, 200);
+    EXPECT_FALSE(idleZeroResp.stoppedByCallback);
+    EXPECT_EQ(collected, "chunk-0\nchunk-1\n");
+
+    // 200 application/json should not be fed into OnSse
+    std::vector<SseEvent> events;
+    const auto jsonResp =
+        req.request("GET", "http://127.0.0.1:5000/get",
+                    OnSse{[&](const SseEvent &ev) { events.push_back(ev); }});
+    EXPECT_EQ(jsonResp.status, 200);
+    EXPECT_TRUE(events.empty());
+    EXPECT_EQ(jsonResp.json()["method"].get<std::string>(), "GET");
+}
+
+TEST(StabilizationHttp, PocoStreamingLatencyTimeoutIsolationAndSseContentType) {
+    using namespace PocoRequestArgs;
+    PocoHttpRequest req;
+
+    // First chunk must arrive promptly without waiting for 8 KiB buffer fill
+    const auto start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::duration firstChunkLatency{};
+    bool sawFirst = false;
+    std::string streamed;
+    const auto streamResp = req.request(
+        "GET", "http://127.0.0.1:5000/idle_stream?chunks=2&delay=0.4",
+        OnData{[&](std::string_view chunk) {
+            if (!sawFirst) {
+                sawFirst = true;
+                firstChunkLatency = std::chrono::steady_clock::now() - start;
+            }
+            streamed.append(chunk);
+        }});
+    EXPECT_EQ(streamResp.status, 200);
+    EXPECT_TRUE(sawFirst);
+    EXPECT_LT(firstChunkLatency, std::chrono::milliseconds(250));
+    EXPECT_EQ(streamed, "chunk-0\nchunk-1\n");
+
+    // Temporary short timeout must not leak into subsequent request
+    EXPECT_THROW(req.request("GET", "http://127.0.0.1:5000/timeout_test",
+                             Timeout{std::chrono::milliseconds(200)}),
+                 std::runtime_error);
+
+    // Order of ConnectTimeout and Timeout must not clobber each other
+    const auto orderedResp =
+        req.request("GET", "http://127.0.0.1:5000/get",
+                    ConnectTimeout{std::chrono::milliseconds(500)},
+                    Timeout{std::chrono::milliseconds(2000)});
+    EXPECT_EQ(orderedResp.status, 200);
+
+    // 200 application/json should not be fed into OnSse
+    std::vector<SseEvent> events;
+    const auto jsonResp =
+        req.request("GET", "http://127.0.0.1:5000/get",
+                    OnSse{[&](const SseEvent &ev) { events.push_back(ev); }});
+    EXPECT_EQ(jsonResp.status, 200);
+    EXPECT_TRUE(events.empty());
+    EXPECT_EQ(jsonResp.json()["method"].get<std::string>(), "GET");
+}

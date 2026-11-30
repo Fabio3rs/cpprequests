@@ -176,6 +176,10 @@ size_t CurlHttpRequest::headerCallback(char *buffer, size_t size, size_t nmemb,
             static_cast<std::map<std::string, std::string> *>(userdata);
         const size_t total = size * nmemb;
         std::string line(buffer, total);
+        if (line.rfind("HTTP/", 0) == 0) {
+            headers->clear();
+            return total;
+        }
         size_t pos = line.find(':');
         if (pos != std::string::npos) {
             std::string key = line.substr(0, pos);
@@ -212,7 +216,7 @@ int CurlHttpRequest::xferInfoCallback(void *clientp, curl_off_t /*dltotal*/,
     if (ctx->stopToken.stop_requested()) {
         return 1;
     }
-    if (ctx->idleTimeout.has_value()) {
+    if (ctx->idleTimeout.has_value() && ctx->idleTimeout->count() > 0) {
         const auto elapsed =
             std::chrono::steady_clock::now() - ctx->lastProgressAt;
         if (elapsed >= *ctx->idleTimeout) {

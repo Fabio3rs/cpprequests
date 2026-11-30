@@ -62,6 +62,17 @@ makeFileWriter(const std::filesystem::path &path) {
         return inner(chunk);
     };
 }
+
+inline bool isEventStreamContentType(std::string_view contentType) {
+    constexpr std::string_view target = "text/event-stream";
+    auto it =
+        std::search(contentType.begin(), contentType.end(), target.begin(),
+                    target.end(), [](char a, char b) {
+                        return std::tolower(static_cast<unsigned char>(a)) ==
+                               std::tolower(static_cast<unsigned char>(b));
+                    });
+    return it != contentType.end();
+}
 } // namespace RequestDetail
 
 #ifdef CPPREQUEST_ENABLE_NLOHMANN_JSON
@@ -72,6 +83,7 @@ struct HttpResponse {
     int status{0};
     std::map<std::string, std::string> headers;
     std::string text;
+    bool stoppedByCallback{false};
 
     bool ok() const { return status >= 200 && status < 300; }
 
