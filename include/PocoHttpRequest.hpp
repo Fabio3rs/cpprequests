@@ -20,6 +20,7 @@
 #include <Poco/Net/HTTPSClientSession.h>
 #include <Poco/Net/PartHandler.h>
 #include <Poco/Net/PartSource.h>
+#include <Poco/Net/StringPartSource.h>
 #include <Poco/StreamCopier.h>
 #include <Poco/URI.h>
 #include <algorithm>
@@ -158,8 +159,12 @@ class PocoHttpRequest {
             response.clear();
             responseCode = 0;
             httpRequest = Poco::Net::HTTPRequest{};
+            userFramingHeaders.clear();
             for (const auto &header : defaultHeaders) {
                 httpRequest.set(header.first, header.second);
+                if (RequestDetail::isFramingHeader(header.first)) {
+                    userFramingHeaders.push_back(header.first);
+                }
             }
 
             Poco::URI uri(currentUrl);
@@ -197,7 +202,7 @@ class PocoHttpRequest {
                     self.inRequest = true;
                     self.activeOnData = nullptr;
                     self.activeMultipart.reset();
-                    self.bodyKind = BodyKind::None;
+                    self.bodyKind = RequestBody::BodyKind::None;
                     self.requestTimeout.reset();
                     self.requestConnectTimeout.reset();
                 }
@@ -205,7 +210,8 @@ class PocoHttpRequest {
                     self.inRequest = false;
                     self.activeOnData = nullptr;
                     self.activeMultipart.reset();
-                    self.bodyKind = BodyKind::None;
+                    self.bodyKind = RequestBody::BodyKind::None;
+                    self.userFramingHeaders.clear();
                     self.requestTimeout.reset();
                     self.requestConnectTimeout.reset();
                 }
@@ -214,6 +220,20 @@ class PocoHttpRequest {
             stoppedByCallback = false;
 
             (args(*this), ...);
+
+            RequestDetail::validateFramingHeaders(bodyKind, userFramingHeaders);
+
+            if (activeMultipart) {
+                bool isPatchWithBody = false;
+                if (httpRequest.getMethod() == "PATCH") {
+                    isPatchWithBody = true;
+                    httpRequest.setMethod("POST");
+                }
+                activeMultipart->prepareSubmit(httpRequest);
+                if (isPatchWithBody) {
+                    httpRequest.setMethod("PATCH");
+                }
+            }
 
             const Poco::Timespan sendRecvTimeout =
                 requestTimeout.value_or(timeout);
@@ -415,8 +435,8 @@ class PocoHttpRequest {
     std::optional<Poco::Timespan> defaultConnectTimeout;
     std::optional<Poco::Timespan> requestTimeout;
     std::optional<Poco::Timespan> requestConnectTimeout;
-    void claimBody(BodyKind kind) {
-        if (bodyKind != BodyKind::None) {
+    void claimBody(RequestBody::BodyKind kind) {
+        if (bodyKind != RequestBody::BodyKind::None) {
             throw std::logic_error("Multiple HTTP body modifiers");
         }
         bodyKind = kind;
@@ -425,7 +445,8 @@ class PocoHttpRequest {
     bool hasDefaultTimeout = false;
     bool inRequest = false;
     bool stoppedByCallback = false;
-    BodyKind bodyKind{BodyKind::None};
+    RequestBody::BodyKind bodyKind{RequestBody::BodyKind::None};
+    std::vector<std::string> userFramingHeaders;
     std::unique_ptr<Poco::Net::HTMLForm> activeMultipart;
     std::function<StreamControl(std::string_view)> activeOnData;
 
@@ -436,10 +457,10 @@ class PocoHttpRequest {
 
 namespace PocoRequestArgs {
 
-using ::Field;
-using ::Fields;
-using ::File;
-using ::Files;
+using RequestBody::Field;
+using RequestBody::Fields;
+using RequestBody::File;
+using RequestBody::Files;
 
 struct ResponsePocoJson {
     auto operator()(PocoHttpRequest & /*ununsed*/, std::istream &is,
@@ -494,7 +515,7 @@ struct ResponseJson {
 
 struct Json {
     void operator()(PocoHttpRequest &request) const {
-        request.claimBody(BodyKind::Json);
+        request.claimBody(RequestBody::BodyKind::Json);
         request.setHeader("Content-Type", "application/json");
         request.setHeader("Content-Length", std::to_string(body.size()));
     }
@@ -567,7 +588,7 @@ template <class ContiguousContainer = std::vector<uint8_t>> struct RawData {
     RawData &operator=(RawData &&) = default;
 
     void operator()(PocoHttpRequest &request) const {
-        request.claimBody(BodyKind::RawData);
+        request.claimBody(RequestBody::BodyKind::RawData);
         const auto byteSize =
             body.size() * sizeof(typename ContiguousContainer::value_type);
         request.setHeader("Content-Length", std::to_string(byteSize));
@@ -594,6 +615,10 @@ RawData(const char (&)[N], std::string = "") -> RawData<std::string>;
 template <class T, std::size_t N>
 RawData(const T (&)[N], std::string = "") -> RawData<std::vector<T>>;
 
+template <class T, std::size_t Extent>
+RawData(std::span<T, Extent>, std::string = "")
+    -> RawData<std::vector<std::remove_cv_t<T>>>;
+
 struct Form {
     Form() = default;
     explicit Form(std::string encodedBody) : body(std::move(encodedBody)) {}
@@ -610,7 +635,7 @@ struct Form {
     }
 
     void operator()(PocoHttpRequest &request) const {
-        request.claimBody(BodyKind::Form);
+        request.claimBody(RequestBody::BodyKind::Form);
         request.setHeader("Content-Type", "application/x-www-form-urlencoded");
         request.setHeader("Content-Length", std::to_string(body.size()));
     }
@@ -620,7 +645,12 @@ struct Form {
     }
 
     static Form fromFields(const std::map<std::string, std::string> &fields) {
-        return Form{Fields{fields}};
+        std::vector<Field> list;
+        list.reserve(fields.size());
+        for (const auto &[k, v] : fields) {
+            list.push_back(Field{k, v});
+        }
+        return Form{Fields{std::move(list)}};
     }
 
     std::string body;
@@ -629,12 +659,47 @@ struct Form {
 struct PocoMultipartSink {
     Poco::Net::HTMLForm &form;
 
-    void addField(const std::string &name, const std::string &value) {
-        form.add(name, value);
+    void addPart(const std::string &name,
+                 std::unique_ptr<Poco::Net::PartSource> source) {
+        form.addPart(name, source.get());
+        (void)source.release();
     }
 
-    void addFile(const std::string &name, const std::filesystem::path &path) {
-        form.addPart(name, new Poco::Net::FilePartSource(path.string()));
+    void addField(const std::string &name, const std::string &value) {
+        RequestDetail::validateMultipartMetadata(name, "multipart field name");
+        addPart(name, std::make_unique<Poco::Net::StringPartSource>(
+                          value, "text/plain"));
+    }
+
+    void addFile(const File &file) {
+        RequestDetail::validateMultipartMetadata(file.name,
+                                                 "multipart field name");
+        RequestDetail::validateMultipartMetadata(file.filename,
+                                                 "multipart filename", true);
+        RequestDetail::validateMultipartMetadata(file.contentType,
+                                                 "multipart content type",
+                                                 true);
+        const std::string effectiveFilename =
+            file.filename.empty() ? file.path.filename().string()
+                                  : file.filename;
+        RequestDetail::validateMultipartMetadata(effectiveFilename,
+                                                 "multipart filename");
+
+        const std::string pathStr = file.path.string();
+        std::unique_ptr<Poco::Net::PartSource> source;
+        if (!file.filename.empty()) {
+            const std::string effectiveType =
+                file.contentType.empty() ? "application/octet-stream"
+                                         : file.contentType;
+            source = std::make_unique<Poco::Net::FilePartSource>(
+                pathStr, file.filename, effectiveType);
+        } else if (!file.contentType.empty()) {
+            source = std::make_unique<Poco::Net::FilePartSource>(
+                pathStr, file.contentType);
+        } else {
+            source = std::make_unique<Poco::Net::FilePartSource>(pathStr);
+        }
+        addPart(file.name, std::move(source));
     }
 };
 
@@ -643,21 +708,11 @@ struct Multipart : RequestDetail::MultipartBase<Parts...> {
     using RequestDetail::MultipartBase<Parts...>::MultipartBase;
 
     void operator()(PocoHttpRequest &request) const {
-        request.claimBody(BodyKind::Multipart);
+        request.claimBody(RequestBody::BodyKind::Multipart);
         request.activeMultipart =
             std::make_unique<Poco::Net::HTMLForm>("multipart/form-data");
         PocoMultipartSink sink{*request.activeMultipart};
         this->applyToSink(sink);
-
-        bool isPatchWithBody = false;
-        if (request.httpRequest.getMethod() == "PATCH") {
-            isPatchWithBody = true;
-            request.httpRequest.setMethod("POST");
-        }
-        request.activeMultipart->prepareSubmit(request.httpRequest);
-        if (isPatchWithBody) {
-            request.httpRequest.setMethod("PATCH");
-        }
     }
 
     void operator()(PocoHttpRequest &request, std::ostream &os) const {
@@ -673,6 +728,9 @@ Multipart(Parts...) -> Multipart<std::decay_t<Parts>...>;
 struct Headers {
     void operator()(PocoHttpRequest &request) const {
         for (const auto &header : headers) {
+            if (RequestDetail::isFramingHeader(header.first)) {
+                request.userFramingHeaders.push_back(header.first);
+            }
             request.setHeader(header.first, header.second);
         }
     }

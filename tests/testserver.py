@@ -81,6 +81,39 @@ def post_route():
     }
     return jsonify(response_data), 200
 
+
+@app.route('/multipart_inspect', methods=['POST'])
+def multipart_inspect_route():
+    import hashlib
+    from email.parser import BytesParser
+    from email.policy import default
+
+    raw_body = request.get_data()
+    content_type = request.headers.get('Content-Type', '')
+    header_bytes = f'Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n'.encode('utf-8')
+    msg = BytesParser(policy=default).parsebytes(header_bytes + raw_body)
+
+    parts = []
+    if msg.is_multipart():
+        for part in msg.iter_parts():
+            payload = part.get_payload(decode=True) or b''
+            filename = part.get_filename()
+            entry = {
+                'name': part.get_param('name', header='content-disposition'),
+                'filename': filename,
+                'content_type': part.get_content_type(),
+                'size': len(payload),
+                'sha256': hashlib.sha256(payload).hexdigest(),
+            }
+            if filename is None:
+                entry['value'] = payload.decode('utf-8', errors='replace')
+            parts.append(entry)
+
+    return jsonify({
+        'parts': parts,
+        'form_lists': {k: v for k, v in request.form.lists()},
+    }), 200
+
 @app.route('/put', methods=['PUT'])
 def put_route():
     # Handle raw data

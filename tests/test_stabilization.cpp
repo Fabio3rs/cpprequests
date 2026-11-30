@@ -5,10 +5,12 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <span>
 #include <sstream>
 #include <stop_token>
 #include <thread>
 #include <type_traits>
+#include <vector>
 
 static_assert(!std::is_copy_constructible_v<CurlHttpRequest>);
 static_assert(!std::is_copy_assignable_v<CurlHttpRequest>);
@@ -722,4 +724,203 @@ TEST(StabilizationHttp, PocoBinaryRawDataIntegrity) {
     EXPECT_EQ(rawResp.status, 200);
     EXPECT_EQ(rawResp.json()["raw_data"].get<std::string>(),
               std::string("A\0B\0C", 5));
+}
+
+TEST(StabilizationUnit, FieldsMultiplicityMetadataValidationAndRawDataSpan) {
+    const RequestBody::Fields repeated{
+        {{"tag", "cpp"}, {"tag", "http"}, {"tag", "network"}}};
+    RequestDetail::UrlEncodedFormSink sink;
+    repeated(sink);
+    EXPECT_EQ(sink.str(), "tag=cpp&tag=http&tag=network");
+
+    EXPECT_THROW(RequestDetail::validateMultipartMetadata("", "name"),
+                 std::invalid_argument);
+    EXPECT_THROW(RequestDetail::validateMultipartMetadata("a\r\nb", "name"),
+                 std::invalid_argument);
+    EXPECT_THROW(RequestDetail::validateMultipartMetadata(
+                     std::string("a\0b", 3), "name"),
+                 std::invalid_argument);
+    EXPECT_THROW(RequestDetail::validateMultipartMetadata("a\"b", "name"),
+                 std::invalid_argument);
+    EXPECT_THROW(RequestDetail::validateMultipartMetadata("a\\b", "name"),
+                 std::invalid_argument);
+    EXPECT_NO_THROW(RequestDetail::validateMultipartMetadata(
+        "", "filename", /*allowEmpty=*/true));
+
+    const std::vector<uint8_t> bytes{'X', '\0', 'Y'};
+    const CurlRequestArgs::RawData curlSpanRaw{std::span<const uint8_t>{bytes},
+                                             "application/octet-stream"};
+    EXPECT_EQ(curlSpanRaw.body, bytes);
+    const PocoRequestArgs::RawData pocoSpanRaw{std::span<const uint8_t>{bytes},
+                                             "application/octet-stream"};
+    EXPECT_EQ(pocoSpanRaw.body, bytes);
+}
+
+namespace {
+template <class RequestT, class ArgsTag> void runSharedMultipartSuite() {
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / "cpprequests_mp_test";
+    std::filesystem::create_directories(tmpDir);
+    const std::filesystem::path binPath = tmpDir / "payload.bin";
+    const std::filesystem::path txtPath = tmpDir / "note.txt";
+
+    // Write binary payload with NULs and non-ASCII bytes; known SHA-256:
+    // python3 -c "import hashlib; print(hashlib.sha256(b'\x00\x01\xff\x00hello\x80\xfe').hexdigest())"
+    const std::string binBytes("\x00\x01\xff\x00hello\x80\xfe", 11);
+    {
+        std::ofstream ofs(binPath, std::ios::binary | std::ios::trunc);
+        ofs.write(binBytes.data(), static_cast<std::streamsize>(binBytes.size()));
+    }
+    {
+        std::ofstream ofs(txtPath, std::ios::binary | std::ios::trunc);
+        ofs << "alpha\nbeta";
+    }
+    const std::string expectedBinSha =
+        "ae0604edeb6b09d6f456539b8f9f5da9c10bef69f1de82eb9cc29fffea55950c";
+    const std::string expectedTxtSha =
+        "bbfb79e82216bd2db1ad2c507d44ddf80aeb12f64f9562056afe93aad43154d9";
+
+    {
+        RequestT req;
+        // Part order, repeated fields, repeated files, custom filename & type
+        const typename ArgsTag::Multipart mp{
+            typename ArgsTag::Field{"first", "one\ntwo"},
+            typename ArgsTag::File{"upload", binPath, "remote.bin",
+                                   "application/x-custom-bin"},
+            typename ArgsTag::Fields{{{"tag", "cpp"}, {"tag", "http"}}},
+            typename ArgsTag::Files{
+                {{"upload", txtPath, "renamed.txt", "text/markdown"},
+                 {"upload", binPath}}},
+            typename ArgsTag::Field{"last", "final"},
+        };
+
+        // Reuse the same const Multipart across two requests
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const auto resp = req.request(
+                "POST", "http://127.0.0.1:5000/multipart_inspect", mp);
+            ASSERT_EQ(resp.status, 200);
+            const auto j = resp.json();
+            const auto &parts = j["parts"];
+            ASSERT_EQ(parts.size(), 7U);
+
+            EXPECT_EQ(parts[0]["name"], "first");
+            EXPECT_EQ(parts[0]["value"], "one\ntwo");
+
+            EXPECT_EQ(parts[1]["name"], "upload");
+            EXPECT_EQ(parts[1]["filename"], "remote.bin");
+            EXPECT_EQ(parts[1]["content_type"], "application/x-custom-bin");
+            EXPECT_EQ(parts[1]["size"], 11);
+            EXPECT_EQ(parts[1]["sha256"], expectedBinSha);
+
+            EXPECT_EQ(parts[2]["name"], "tag");
+            EXPECT_EQ(parts[2]["value"], "cpp");
+            EXPECT_EQ(parts[3]["name"], "tag");
+            EXPECT_EQ(parts[3]["value"], "http");
+
+            EXPECT_EQ(parts[4]["name"], "upload");
+            EXPECT_EQ(parts[4]["filename"], "renamed.txt");
+            EXPECT_EQ(parts[4]["content_type"], "text/markdown");
+            EXPECT_EQ(parts[4]["size"], 10);
+            EXPECT_EQ(parts[4]["sha256"], expectedTxtSha);
+
+            EXPECT_EQ(parts[5]["name"], "upload");
+            EXPECT_EQ(parts[5]["filename"], "payload.bin");
+            EXPECT_EQ(parts[5]["size"], 11);
+            EXPECT_EQ(parts[5]["sha256"], expectedBinSha);
+
+            EXPECT_EQ(parts[6]["name"], "last");
+            EXPECT_EQ(parts[6]["value"], "final");
+        }
+
+        // Framing header conflicts (via Headers{} in both orders and persistent)
+        EXPECT_THROW(
+            req.request("POST", "http://127.0.0.1:5000/multipart_inspect", mp,
+                        typename ArgsTag::Headers{
+                            {{"Content-Type", "application/json"}}}),
+            std::logic_error);
+        EXPECT_THROW(
+            req.request("POST", "http://127.0.0.1:5000/multipart_inspect",
+                        typename ArgsTag::Headers{
+                            {{"Content-Length", "123"}}},
+                        mp),
+            std::logic_error);
+        EXPECT_THROW(
+            req.request("POST", "http://127.0.0.1:5000/multipart_inspect", mp,
+                        typename ArgsTag::Headers{
+                            {{"transfer-encoding", "chunked"}}}),
+            std::logic_error);
+
+        // Missing file throws, and request remains reusable afterwards
+        EXPECT_THROW(
+            req.request("POST", "http://127.0.0.1:5000/multipart_inspect",
+                        typename ArgsTag::Multipart{
+                            typename ArgsTag::Field{"ok", "1"},
+                            typename ArgsTag::File{
+                                "missing", tmpDir / "does_not_exist.bin"}}),
+            std::exception);
+
+        // Metadata injection rejected, and request remains reusable afterwards
+        EXPECT_THROW(
+            req.request("POST", "http://127.0.0.1:5000/multipart_inspect",
+                        typename ArgsTag::Multipart{typename ArgsTag::File{
+                            "bad\"name", binPath}}),
+            std::invalid_argument);
+
+        // Multipart combined with OnSse
+        std::vector<SseEvent> events;
+        const auto sseResp = req.request(
+            "POST", "http://127.0.0.1:5000/sse", mp,
+            typename ArgsTag::OnSse{[&](const SseEvent &ev) {
+                events.push_back(ev);
+                return StreamControl::Continue;
+            }});
+        EXPECT_EQ(sseResp.status, 200);
+        ASSERT_FALSE(events.empty());
+        EXPECT_EQ(events.front().event, "start");
+    }
+
+    // Persistent default header conflict
+    {
+        RequestT req;
+        req.setHeader("Content-Type", "application/json");
+        EXPECT_THROW(
+            req.request("POST", "http://127.0.0.1:5000/multipart_inspect",
+                        typename ArgsTag::Multipart{
+                            typename ArgsTag::Field{"k", "v"}}),
+            std::logic_error);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+struct CurlTag {
+    template <class... P>
+    using Multipart = CurlRequestArgs::Multipart<P...>;
+    using Field = CurlRequestArgs::Field;
+    using Fields = CurlRequestArgs::Fields;
+    using File = CurlRequestArgs::File;
+    using Files = CurlRequestArgs::Files;
+    using Headers = CurlRequestArgs::Headers;
+    using OnSse = CurlRequestArgs::OnSse;
+};
+
+struct PocoTag {
+    template <class... P>
+    using Multipart = PocoRequestArgs::Multipart<P...>;
+    using Field = PocoRequestArgs::Field;
+    using Fields = PocoRequestArgs::Fields;
+    using File = PocoRequestArgs::File;
+    using Files = PocoRequestArgs::Files;
+    using Headers = PocoRequestArgs::Headers;
+    using OnSse = PocoRequestArgs::OnSse;
+};
+} // namespace
+
+TEST(StabilizationHttp, SharedMultipartIntegrityAndEdgeCasesCurl) {
+    runSharedMultipartSuite<CurlHttpRequest, CurlTag>();
+}
+
+TEST(StabilizationHttp, SharedMultipartIntegrityAndEdgeCasesPoco) {
+    runSharedMultipartSuite<PocoHttpRequest, PocoTag>();
 }
