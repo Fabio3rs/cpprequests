@@ -35,9 +35,16 @@ endif()
 find_package(CURL REQUIRED)
 find_package(Poco COMPONENTS Crypto JSON Net NetSSL)
 
-# if include/nlohmann/json.hpp exists, enable it
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/nlohmann/json.hpp")
+# Find nlohmann_json package (optional for JSON functionality)
+find_package(nlohmann_json)
+
+if(nlohmann_json_FOUND)
+    message(STATUS "Found nlohmann_json package - JSON support enabled")
     add_definitions(-DCPPREQUEST_ENABLE_NLOHMANN_JSON)
+    set(NLOHMANN_JSON_AVAILABLE TRUE)
+else()
+    message(STATUS "nlohmann_json package not found - JSON support disabled")
+    set(NLOHMANN_JSON_AVAILABLE FALSE)
 endif()
 
 if(ENABLE_SANITIZERS)
@@ -78,6 +85,11 @@ add_library(CppRequests_lib STATIC ${SOURCES})
 add_library(cpprequests::cpprequests ALIAS CppRequests_lib)
 target_include_directories(CppRequests_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(CppRequests_lib PUBLIC CURL::libcurl ${Poco_LIBRARIES})
+
+# Link nlohmann_json to the library if available
+if(NLOHMANN_JSON_AVAILABLE)
+    target_link_libraries(CppRequests_lib PUBLIC nlohmann_json::nlohmann_json)
+endif()
 
 # Add executable
 add_executable(CppRequests "src/main.cpp")
