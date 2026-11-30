@@ -110,23 +110,6 @@ inline long toCurlSeconds(std::chrono::seconds sec, const char *label) {
     }
     return static_cast<long>(sec.count());
 }
-
-inline std::string urlEncode(const std::string &value) {
-    static constexpr char hex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(value.size());
-    for (char ch : value) {
-        const auto c = static_cast<unsigned char>(ch);
-        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-            out.push_back(static_cast<char>(c));
-        } else {
-            out.push_back('%');
-            out.push_back(hex[(c >> 4) & 0x0F]);
-            out.push_back(hex[c & 0x0F]);
-        }
-    }
-    return out;
-}
 } // namespace CurlDetail
 
 // RAII wrapper for curl_slist
@@ -358,6 +341,7 @@ class CurlHttpRequest {
                     }
                     self.activeHeaders = nullptr;
                     self.activeTransfer = nullptr;
+                    self.bodyKind = BodyKind::None;
                     self.mime.reset();
                     self.currentUrl.clear();
                 }
@@ -606,8 +590,16 @@ class CurlHttpRequest {
     CurlDetail::curlraii_t curl;
     std::string responseBody;
     std::map<std::string, std::string> responseHeaders;
+    void claimBody(BodyKind kind) {
+        if (bodyKind != BodyKind::None) {
+            throw std::logic_error("Multiple HTTP body modifiers");
+        }
+        bodyKind = kind;
+    }
+
     int responseCode{0};
     bool stoppedByCallback{false};
+    BodyKind bodyKind{BodyKind::None};
     std::vector<std::pair<std::string, std::string>> defaultHeaders;
     CurlSlist *activeHeaders{nullptr};
     TransferContext *activeTransfer{nullptr};
@@ -630,6 +622,11 @@ class CurlHttpRequest {
 
 namespace CurlRequestArgs {
 
+using ::Field;
+using ::Fields;
+using ::File;
+using ::Files;
+
 struct ResponseJson {
 #ifdef CPPREQUEST_ENABLE_NLOHMANN_JSON
     auto operator()(const std::string &json, int /*ununse*/) const {
@@ -640,6 +637,7 @@ struct ResponseJson {
 
 struct Json {
     void operator()(CurlHttpRequest &request) const {
+        request.claimBody(BodyKind::Json);
         request.setHeader("Content-Type", "application/json");
 
         CurlDetail::checkCurl(curl_easy_setopt(request.curl.get(),
@@ -702,6 +700,7 @@ template <class ContiguousContainer = std::vector<uint8_t>> struct RawData {
     RawData &operator=(RawData &&) = default;
 
     void operator()(CurlHttpRequest &request) const {
+        request.claimBody(BodyKind::RawData);
         const auto byteSize =
             body.size() * sizeof(typename ContiguousContainer::value_type);
         CurlDetail::checkCurl(curl_easy_setopt(request.curl.get(),
@@ -728,7 +727,22 @@ template <class T, std::size_t N>
 RawData(const T (&)[N], std::string = "") -> RawData<std::vector<T>>;
 
 struct Form {
+    Form() = default;
+    explicit Form(std::string encodedBody) : body(std::move(encodedBody)) {}
+
+    template <class... Parts>
+        requires(sizeof...(Parts) > 0 &&
+                 (std::invocable<const Parts &,
+                                 RequestDetail::UrlEncodedFormSink &> &&
+                  ...))
+    explicit Form(Parts... parts) {
+        RequestDetail::UrlEncodedFormSink sink;
+        (parts(sink), ...);
+        body = sink.str();
+    }
+
     void operator()(CurlHttpRequest &request) const {
+        request.claimBody(BodyKind::Form);
         request.setHeader("Content-Type", "application/x-www-form-urlencoded");
 
         CurlDetail::checkCurl(curl_easy_setopt(request.curl.get(),
@@ -742,15 +756,7 @@ struct Form {
     }
 
     static Form fromFields(const std::map<std::string, std::string> &fields) {
-        std::ostringstream oss;
-        for (auto it = fields.begin(); it != fields.end(); ++it) {
-            if (it != fields.begin()) {
-                oss << '&';
-            }
-            oss << CurlDetail::urlEncode(it->first) << '='
-                << CurlDetail::urlEncode(it->second);
-        }
-        return Form{oss.str()};
+        return Form{Fields{fields}};
     }
 
     std::string body;
@@ -847,44 +853,57 @@ struct Cookies {
     std::string cookies;
 };
 
-struct Files {
+struct CurlMimeSink {
+    curl_mime *mime;
+
+    void addField(const std::string &name, const std::string &value) {
+        curl_mimepart *part = curl_mime_addpart(mime);
+        if (!part) {
+            throw std::runtime_error("curl_mime_addpart failed");
+        }
+        CurlDetail::checkCurl(curl_mime_name(part, name.c_str()),
+                              "curl_mime_name");
+        CurlDetail::checkCurl(curl_mime_data(part, value.data(), value.size()),
+                              "curl_mime_data");
+    }
+
+    void addFile(const std::string &name, const std::filesystem::path &path) {
+        curl_mimepart *part = curl_mime_addpart(mime);
+        if (!part) {
+            throw std::runtime_error("curl_mime_addpart failed");
+        }
+        CurlDetail::checkCurl(curl_mime_name(part, name.c_str()),
+                              "curl_mime_name");
+        const std::string pathStr = path.string();
+        CurlDetail::checkCurl(curl_mime_filedata(part, pathStr.c_str()),
+                              "curl_mime_filedata");
+    }
+};
+
+template <class... Parts>
+struct Multipart : RequestDetail::MultipartBase<Parts...> {
+    using RequestDetail::MultipartBase<Parts...>::MultipartBase;
+
     void operator()(CurlHttpRequest &request) const {
-        if (files.empty()) {
-            return;
-        }
+        request.claimBody(BodyKind::Multipart);
 
+        request.mime.reset(curl_mime_init(request.curl.get()));
         if (!request.mime) {
-            request.mime.reset(curl_mime_init(request.curl.get()));
-            if (!request.mime) {
-                throw std::bad_alloc{};
-            }
+            throw std::bad_alloc{};
         }
 
-        for (const auto &file : files) {
-            curl_mimepart *part = curl_mime_addpart(request.mime.get());
-            if (!part) {
-                throw std::runtime_error("curl_mime_addpart failed");
-            }
-            CurlDetail::checkCurl(curl_mime_name(part, file.name.c_str()),
-                                  "curl_mime_name");
-            CurlDetail::checkCurl(
-                curl_mime_filedata(part, file.filename.c_str()),
-                "curl_mime_filedata");
-        }
+        CurlMimeSink sink{request.mime.get()};
+        this->applyToSink(sink);
 
         CurlDetail::checkCurl(curl_easy_setopt(request.curl.get(),
                                                CURLOPT_MIMEPOST,
                                                request.mime.get()),
                               "CURLOPT_MIMEPOST");
     }
-
-    struct File {
-        std::string name;
-        std::string filename;
-    };
-
-    std::vector<File> files;
 };
+
+template <class... Parts>
+Multipart(Parts...) -> Multipart<std::decay_t<Parts>...>;
 
 struct OnData {
     template <class Fn>

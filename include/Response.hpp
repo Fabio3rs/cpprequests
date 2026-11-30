@@ -1,4 +1,5 @@
 #pragma once
+#include "RequestBody.hpp"
 #include <algorithm>
 #include <cctype>
 #include <concepts>

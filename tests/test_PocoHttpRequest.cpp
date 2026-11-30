@@ -1,5 +1,4 @@
 #include "PocoHttpRequest.hpp"
-#include <Poco/Net/HTMLForm.h>
 #include <gtest/gtest.h>
 
 class PocoHttpRequestTest : public ::testing::Test {
@@ -42,10 +41,9 @@ TEST_F(PocoHttpRequestTest, PutRequestRawData) {
 
 // PATCH Request with Form Data
 TEST_F(PocoHttpRequestTest, PatchRequestFormData) {
+    using namespace PocoRequestArgs;
     const std::string url = "http://127.0.0.1:5000/patch";
-    Poco::Net::HTMLForm form;
-    form.set("key", "value");
-    request.patch(url, PocoRequestArgs::Form(form));
+    request.patch(url, Form{Field{"key", "value"}});
     EXPECT_EQ(request.getResponseCode(), 200);
     const auto response = request.getResponseJson();
     EXPECT_EQ(response["method"].get<std::string>(), "PATCH");
@@ -83,14 +81,8 @@ TEST_F(PocoHttpRequestTest, TimeoutSetting) {
 TEST_F(PocoHttpRequestTest, FileUpload) {
     using namespace PocoRequestArgs;
     const std::string url = "http://127.0.0.1:5000/post";
-    Files::File file = {"testserver.py", CURSOURCEDIR "/testserver.py"};
-    try {
-        request.post(url, Files{{file}});
-    } catch (const Poco::Exception &e) {
-        ASSERT_TRUE(false) << e.displayText() << " " << e.what() << std::endl;
-    } catch (const std::exception &e) {
-        ASSERT_TRUE(false) << e.what() << std::endl;
-    }
+    request.post(
+        url, Multipart{File{"testserver.py", CURSOURCEDIR "/testserver.py"}});
     EXPECT_EQ(request.getResponseCode(), 200);
     const auto response = request.getResponseJson();
 
@@ -102,16 +94,9 @@ TEST_F(PocoHttpRequestTest, FileUpload) {
 TEST_F(PocoHttpRequestTest, FileUploadWithFormFields) {
     using namespace PocoRequestArgs;
     const std::string url = "http://127.0.0.1:5000/post";
-    Files::File file = {"testserver.py", CURSOURCEDIR "/testserver.py"};
-    Poco::Net::HTMLForm form;
-    form.set("key", "value");
-    try {
-        request.post(url, Files{{file}}, Form{form});
-    } catch (const Poco::Exception &e) {
-        ASSERT_TRUE(false) << e.displayText() << " " << e.what() << std::endl;
-    } catch (const std::exception &e) {
-        ASSERT_TRUE(false) << e.what() << std::endl;
-    }
+    request.post(url,
+                 Multipart{File{"testserver.py", CURSOURCEDIR "/testserver.py"},
+                           Field{"key", "value"}});
     EXPECT_EQ(request.getResponseCode(), 200);
     const auto response = request.getResponseJson();
 

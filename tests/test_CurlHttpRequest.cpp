@@ -41,9 +41,9 @@ TEST_F(CurlHttpRequestTest, PutRequestRawData) {
 
 // PATCH Request with Form Data
 TEST_F(CurlHttpRequestTest, PatchRequestFormData) {
+    using namespace CurlRequestArgs;
     const std::string url = "http://127.0.0.1:5000/patch";
-    std::string form_data = "key=value";
-    request.patch(url, CurlRequestArgs::Form(form_data));
+    request.patch(url, Form{Field{"key", "value"}});
     EXPECT_EQ(request.getResponseCode(), 200);
     const auto response = request.getResponseJson();
     EXPECT_EQ(response["method"].get<std::string>(), "PATCH");
@@ -81,8 +81,8 @@ TEST_F(CurlHttpRequestTest, TimeoutSetting) {
 TEST_F(CurlHttpRequestTest, FileUpload) {
     using namespace CurlRequestArgs;
     const std::string url = "http://127.0.0.1:5000/post";
-    Files::File file = {"testserver.py", CURSOURCEDIR "/testserver.py"};
-    request.post(url, Files{{file}});
+    request.post(
+        url, Multipart{File{"testserver.py", CURSOURCEDIR "/testserver.py"}});
     EXPECT_EQ(request.getResponseCode(), 200);
     const auto response = request.getResponseJson();
 

@@ -1,7 +1,6 @@
 #include "CppRequests.hpp"
 #include "CurlHttpRequest.hpp"
 #include "PocoHttpRequest.hpp"
-#include <Poco/Net/HTMLForm.h>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -82,8 +81,8 @@ TEST(StabilizationHttp, CurlRequestIsolationMultipartThenGet) {
     using namespace CurlRequestArgs;
     CurlHttpRequest req;
 
-    Files::File file = {"testserver.py", CURSOURCEDIR "/testserver.py"};
-    req.post("http://127.0.0.1:5000/post", Files{{file}});
+    req.post("http://127.0.0.1:5000/post",
+             Multipart{File{"testserver.py", CURSOURCEDIR "/testserver.py"}});
     EXPECT_EQ(req.getResponseCode(), 200);
 
     req.get("http://127.0.0.1:5000/get");
@@ -134,17 +133,21 @@ TEST(StabilizationHttp, PocoTwoArgCallbackWorks) {
     EXPECT_EQ(status, 200);
 }
 
-TEST(StabilizationHttp, PocoFilesWithFormDoesNotMutateCallerForm) {
+TEST(StabilizationHttp, PocoMultipartWithFieldsAndFiles) {
     using namespace PocoRequestArgs;
     PocoHttpRequest req;
-    Files::File file = {"testserver.py", CURSOURCEDIR "/testserver.py"};
-    Poco::Net::HTMLForm form;
-    form.set("key", "value");
 
-    req.post("http://127.0.0.1:5000/post", Files{{file}}, Form{form});
-    EXPECT_EQ(req.getResponseCode(), 200);
-    // Caller's form should still be usable as a plain URL-encoded form
-    EXPECT_EQ(form.getEncoding(), Poco::Net::HTMLForm::ENCODING_URL);
+    const auto resp = req.request(
+        "POST", "http://127.0.0.1:5000/post",
+        Multipart{Field{"key", "value"}, Fields{{{"a", "1"}, {"b", "2"}}},
+                  Files{{{"testserver.py", CURSOURCEDIR "/testserver.py"}}}});
+    EXPECT_EQ(resp.status, 200);
+    const auto json = resp.json();
+    EXPECT_EQ(json["files"]["testserver.py"].get<std::string>(),
+              "testserver.py");
+    EXPECT_EQ(json["data"]["key"].get<std::string>(), "value");
+    EXPECT_EQ(json["data"]["a"].get<std::string>(), "1");
+    EXPECT_EQ(json["data"]["b"].get<std::string>(), "2");
 }
 
 TEST(StabilizationUnit, CurlTimeoutValidation) {
@@ -643,4 +646,80 @@ TEST(StabilizationHttp, PocoStreamingLatencyTimeoutIsolationAndSseContentType) {
     EXPECT_EQ(jsonResp.status, 200);
     EXPECT_TRUE(events.empty());
     EXPECT_EQ(jsonResp.json()["method"].get<std::string>(), "GET");
+}
+
+TEST(StabilizationUnit, UnifiedFormAndBodyConflictDetection) {
+    {
+        using namespace CurlRequestArgs;
+        const Form f{Field{"grant_type", "authorization_code"},
+                     Fields{{{"code", "a+b"}, {"verifier", "x y"}}}};
+        EXPECT_EQ(f.body,
+                  "grant_type=authorization_code&code=a%2Bb&verifier=x%20y");
+
+        CurlHttpRequest req;
+        EXPECT_THROW(req.post("http://127.0.0.1:5000/post",
+                              Json(std::string("{}")), Json(std::string("{}"))),
+                     std::logic_error);
+        EXPECT_THROW(req.post("http://127.0.0.1:5000/post",
+                              Json(std::string("{}")), Form{Field{"a", "1"}}),
+                     std::logic_error);
+        EXPECT_THROW(req.post("http://127.0.0.1:5000/post",
+                              RawData{"abc", "text/plain"},
+                              Multipart{Field{"a", "1"}}),
+                     std::logic_error);
+    }
+    {
+        using namespace PocoRequestArgs;
+        const Form f{Field{"grant_type", "authorization_code"},
+                     Fields{{{"code", "a+b"}, {"verifier", "x y"}}}};
+        EXPECT_EQ(f.body,
+                  "grant_type=authorization_code&code=a%2Bb&verifier=x%20y");
+
+        PocoHttpRequest req;
+        EXPECT_THROW(req.post("http://127.0.0.1:5000/post",
+                              Json(std::string("{}")), Json(std::string("{}"))),
+                     std::logic_error);
+        EXPECT_THROW(req.post("http://127.0.0.1:5000/post",
+                              Json(std::string("{}")), Form{Field{"a", "1"}}),
+                     std::logic_error);
+    }
+}
+
+TEST(StabilizationHttp, CurlMultipartAndBinaryRawDataIntegrity) {
+    using namespace CurlRequestArgs;
+    CurlHttpRequest req;
+
+    const auto mpResp = req.request(
+        "POST", "http://127.0.0.1:5000/post",
+        Multipart{Field{"purpose", "user_data"},
+                  Fields{{{"a", "1"}, {"b", "2"}}},
+                  Files{{{"testserver.py", CURSOURCEDIR "/testserver.py"}}}});
+    EXPECT_EQ(mpResp.status, 200);
+    const auto mpJson = mpResp.json();
+    EXPECT_EQ(mpJson["files"]["testserver.py"].get<std::string>(),
+              "testserver.py");
+    EXPECT_EQ(mpJson["data"]["purpose"].get<std::string>(), "user_data");
+    EXPECT_EQ(mpJson["data"]["a"].get<std::string>(), "1");
+    EXPECT_EQ(mpJson["data"]["b"].get<std::string>(), "2");
+
+    const std::vector<uint8_t> binaryPayload{'A', '\0', 'B', '\0', 'C'};
+    const auto rawResp =
+        req.request("PUT", "http://127.0.0.1:5000/put",
+                    RawData{binaryPayload, "application/octet-stream"});
+    EXPECT_EQ(rawResp.status, 200);
+    EXPECT_EQ(rawResp.json()["raw_data"].get<std::string>(),
+              std::string("A\0B\0C", 5));
+}
+
+TEST(StabilizationHttp, PocoBinaryRawDataIntegrity) {
+    using namespace PocoRequestArgs;
+    PocoHttpRequest req;
+
+    const std::vector<uint8_t> binaryPayload{'A', '\0', 'B', '\0', 'C'};
+    const auto rawResp =
+        req.request("PUT", "http://127.0.0.1:5000/put",
+                    RawData{binaryPayload, "application/octet-stream"});
+    EXPECT_EQ(rawResp.status, 200);
+    EXPECT_EQ(rawResp.json()["raw_data"].get<std::string>(),
+              std::string("A\0B\0C", 5));
 }

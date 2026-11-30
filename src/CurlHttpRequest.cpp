@@ -238,8 +238,8 @@ std::string CurlHttpRequest::buildQueryString(
         if (it != params.begin()) {
             oss << "&";
         }
-        oss << CurlDetail::urlEncode(it->first) << "="
-            << CurlDetail::urlEncode(it->second);
+        oss << RequestDetail::urlEncode(it->first) << "="
+            << RequestDetail::urlEncode(it->second);
     }
     return oss.str();
 }
