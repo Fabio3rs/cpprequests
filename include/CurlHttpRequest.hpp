@@ -37,22 +37,21 @@ namespace CurlDetail {
 /**
  * @brief RAII curl CURL* deallocator curl_easy_cleanup
  */
-class curlraii {
-  public:
-    void operator()(CURL *curl) { curl_easy_cleanup(curl); }
+struct curlraii {
+    void operator()(CURL *curl) const noexcept { curl_easy_cleanup(curl); }
 };
 
 /**
  * @brief RAII curl curl_slist deallocator curl_slist_free_all
  */
-class curlslitraii {
-  public:
-    void operator()(curl_slist *curl) { curl_slist_free_all(curl); }
+struct curlslitraii {
+    void operator()(curl_slist *curl) const noexcept {
+        curl_slist_free_all(curl);
+    }
 };
 
-class curlmimeraii {
-  public:
-    void operator()(curl_mime *mime) { curl_mime_free(mime); }
+struct curlmimeraii {
+    void operator()(curl_mime *mime) const noexcept { curl_mime_free(mime); }
 };
 
 /**
@@ -97,15 +96,7 @@ inline std::string urlEncode(const std::string &value) {
 // RAII wrapper for curl_slist
 class CurlSlist {
   public:
-    CurlSlist() = default;
-    ~CurlSlist() = default;
-
-    curl_slist *get() { return list.get(); }
-    CurlDetail::curlslitraii_t &get_ptr() { return list; }
-
-    // Delete copy operations
-    CurlSlist(const CurlSlist &) = delete;
-    CurlSlist &operator=(const CurlSlist &) = delete;
+    curl_slist *get() const noexcept { return list.get(); }
 
     CurlSlist &setHeader(const std::string &key, const std::string &value) {
         CurlDetail::validateHeaderPart(key, "header name");
@@ -125,18 +116,6 @@ class CurlSlist {
             this->list.reset(updated);
         }
 
-        return *this;
-    }
-
-    // Allow move
-    CurlSlist(CurlSlist &&other) noexcept : list(std::move(other.list)) {
-        other.list = nullptr;
-    }
-
-    CurlSlist &operator=(CurlSlist &&other) noexcept {
-        if (this != &other) {
-            list = std::move(other.list);
-        }
         return *this;
     }
 
@@ -344,7 +323,10 @@ class CurlHttpRequest {
 
             struct ScopeGuard {
                 CurlHttpRequest &self;
-                ~ScopeGuard() {
+                ~ScopeGuard() noexcept {
+                    if (self.curl) {
+                        curl_easy_reset(self.curl.get());
+                    }
                     self.activeHeaders = nullptr;
                     self.mime.reset();
                     self.currentUrl.clear();
@@ -754,8 +736,10 @@ struct Files {
         }
 
         if (!request.mime) {
-            request.mime =
-                CurlDetail::curlmimeraii_t(curl_mime_init(request.curl.get()));
+            request.mime.reset(curl_mime_init(request.curl.get()));
+            if (!request.mime) {
+                throw std::bad_alloc{};
+            }
         }
 
         for (const auto &file : files) {

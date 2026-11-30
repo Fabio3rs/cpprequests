@@ -37,7 +37,6 @@ CurlHttpRequest::CurlHttpRequest(CurlHttpRequest &&other) noexcept
       retryDelay(other.retryDelay), followRedirects(other.followRedirects),
       maxRedirects(other.maxRedirects), verifySsl(other.verifySsl),
       defaultTimeout(other.defaultTimeout) {
-    other.curl = nullptr;
     other.responseCode = 0;
 }
 
@@ -59,7 +58,6 @@ CurlHttpRequest &CurlHttpRequest::operator=(CurlHttpRequest &&other) noexcept {
         verifySsl = other.verifySsl;
         defaultTimeout = other.defaultTimeout;
 
-        other.curl = nullptr;
         other.responseCode = 0;
     }
     return *this;
