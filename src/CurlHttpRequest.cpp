@@ -17,7 +17,7 @@ void ensureCurlGlobalInit() {
 
 CurlHttpRequest::CurlHttpRequest() {
     ensureCurlGlobalInit();
-    curl = curl_easy_init();
+    curl = CurlDetail::curlraii_t{curl_easy_init()};
     if (!curl) {
         throw std::runtime_error("Failed to initialize cURL");
     }
@@ -25,15 +25,10 @@ CurlHttpRequest::CurlHttpRequest() {
     setFollowRedirects(true);
 }
 
-CurlHttpRequest::~CurlHttpRequest() {
-    if (curl) {
-        curl_easy_cleanup(curl);
-        curl = nullptr;
-    }
-}
+CurlHttpRequest::~CurlHttpRequest() = default;
 
 CurlHttpRequest::CurlHttpRequest(CurlHttpRequest &&other) noexcept
-    : curl(other.curl), responseBody(std::move(other.responseBody)),
+    : curl(std::move(other.curl)), responseBody(std::move(other.responseBody)),
       responseHeaders(std::move(other.responseHeaders)),
       responseCode(other.responseCode),
       defaultHeaders(std::move(other.defaultHeaders)), activeHeaders(nullptr),
@@ -48,10 +43,7 @@ CurlHttpRequest::CurlHttpRequest(CurlHttpRequest &&other) noexcept
 
 CurlHttpRequest &CurlHttpRequest::operator=(CurlHttpRequest &&other) noexcept {
     if (this != &other) {
-        if (curl) {
-            curl_easy_cleanup(curl);
-        }
-        curl = other.curl;
+        curl = std::move(other.curl);
         responseBody = std::move(other.responseBody);
         responseHeaders = std::move(other.responseHeaders);
         responseCode = other.responseCode;
@@ -90,8 +82,9 @@ CurlHttpRequest &CurlHttpRequest::setHeader(const std::string &key,
 }
 
 void CurlHttpRequest::applyTimeout(long timeout) {
-    CurlDetail::checkCurl(curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout),
-                          "CURLOPT_TIMEOUT");
+    CurlDetail::checkCurl(
+        curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, timeout),
+        "CURLOPT_TIMEOUT");
 }
 
 CurlHttpRequest &CurlHttpRequest::setTimeout(long timeout) {
@@ -104,9 +97,9 @@ CurlHttpRequest &CurlHttpRequest::setTimeout(long timeout) {
 
 void CurlHttpRequest::applyFollowRedirects(bool enable, long max) {
     CurlDetail::checkCurl(
-        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, enable ? 1L : 0L),
+        curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, enable ? 1L : 0L),
         "CURLOPT_FOLLOWLOCATION");
-    CurlDetail::checkCurl(curl_easy_setopt(curl, CURLOPT_MAXREDIRS, max),
+    CurlDetail::checkCurl(curl_easy_setopt(curl.get(), CURLOPT_MAXREDIRS, max),
                           "CURLOPT_MAXREDIRS");
 }
 
@@ -121,10 +114,10 @@ CurlHttpRequest &CurlHttpRequest::setFollowRedirects(bool enable, long max) {
 
 void CurlHttpRequest::applyVerifySsl(bool verify) {
     CurlDetail::checkCurl(
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, verify ? 1L : 0L),
+        curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, verify ? 1L : 0L),
         "CURLOPT_SSL_VERIFYPEER");
     CurlDetail::checkCurl(
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, verify ? 2L : 0L),
+        curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYHOST, verify ? 2L : 0L),
         "CURLOPT_SSL_VERIFYHOST");
 }
 

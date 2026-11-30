@@ -34,6 +34,34 @@
 #include <curl/curl.h>
 
 namespace CurlDetail {
+/**
+ * @brief RAII curl CURL* deallocator curl_easy_cleanup
+ */
+class curlraii {
+  public:
+    void operator()(CURL *curl) { curl_easy_cleanup(curl); }
+};
+
+/**
+ * @brief RAII curl curl_slist deallocator curl_slist_free_all
+ */
+class curlslitraii {
+  public:
+    void operator()(curl_slist *curl) { curl_slist_free_all(curl); }
+};
+
+class curlmimeraii {
+  public:
+    void operator()(curl_mime *mime) { curl_mime_free(mime); }
+};
+
+/**
+ * @brief RAII curl typedefs with unique_ptr
+ */
+typedef std::unique_ptr<CURL, curlraii> curlraii_t;
+typedef std::unique_ptr<curl_slist, curlslitraii> curlslitraii_t;
+typedef std::unique_ptr<curl_mime, curlmimeraii> curlmimeraii_t;
+
 inline void checkCurl(CURLcode code, const char *op) {
     if (code != CURLE_OK) {
         throw std::runtime_error(std::string(op) + ": " +
@@ -69,16 +97,11 @@ inline std::string urlEncode(const std::string &value) {
 // RAII wrapper for curl_slist
 class CurlSlist {
   public:
-    CurlSlist() : list(nullptr) {}
-    ~CurlSlist() {
-        if (list) {
-            curl_slist_free_all(list);
-            list = nullptr;
-        }
-    }
+    CurlSlist() = default;
+    ~CurlSlist() = default;
 
-    curl_slist *get() { return list; }
-    curl_slist **get_ptr() { return &list; }
+    curl_slist *get() { return list.get(); }
+    CurlDetail::curlslitraii_t &get_ptr() { return list; }
 
     // Delete copy operations
     CurlSlist(const CurlSlist &) = delete;
@@ -92,73 +115,33 @@ class CurlSlist {
 
     CurlSlist &append(const std::string &header) {
         CurlDetail::validateHeaderPart(header, "header");
-        curl_slist *updated = curl_slist_append(this->list, header.c_str());
+        curl_slist *updated =
+            curl_slist_append(this->list.get(), header.c_str());
         if (!updated) {
             throw std::bad_alloc{};
         }
-        this->list = updated;
+
+        if (this->list.get() != updated) {
+            this->list.reset(updated);
+        }
+
         return *this;
     }
 
     // Allow move
-    CurlSlist(CurlSlist &&other) noexcept : list(other.list) {
+    CurlSlist(CurlSlist &&other) noexcept : list(std::move(other.list)) {
         other.list = nullptr;
     }
 
     CurlSlist &operator=(CurlSlist &&other) noexcept {
         if (this != &other) {
-            if (list) {
-                curl_slist_free_all(list);
-                list = nullptr;
-            }
-            list = other.list;
-            other.list = nullptr;
+            list = std::move(other.list);
         }
         return *this;
     }
 
   private:
-    curl_slist *list;
-};
-
-// RAII wrapper for curl_mime
-class CurlMime {
-  public:
-    explicit CurlMime(CURL *curl) : mime(curl_mime_init(curl)) {
-        if (!mime) {
-            throw std::runtime_error("Failed to initialize cURL MIME");
-        }
-    }
-    ~CurlMime() {
-        if (mime) {
-            curl_mime_free(mime);
-            mime = nullptr;
-        }
-    }
-
-    curl_mime *get() { return mime; }
-
-    // Delete copy operations
-    CurlMime(const CurlMime &) = delete;
-    CurlMime &operator=(const CurlMime &) = delete;
-
-    // Allow move
-    CurlMime(CurlMime &&other) noexcept : mime(other.mime) {
-        other.mime = nullptr;
-    }
-    CurlMime &operator=(CurlMime &&other) noexcept {
-        if (this != &other) {
-            if (mime) {
-                curl_mime_free(mime);
-            }
-            mime = other.mime;
-            other.mime = nullptr;
-        }
-        return *this;
-    }
-
-  private:
-    curl_mime *mime;
+    CurlDetail::curlslitraii_t list;
 };
 
 class CurlHttpRequest {
@@ -318,7 +301,7 @@ class CurlHttpRequest {
 #endif
 
     void setCurlOption(CURLoption option, long value) {
-        CurlDetail::checkCurl(curl_easy_setopt(curl, option, value),
+        CurlDetail::checkCurl(curl_easy_setopt(curl.get(), option, value),
                               "curl_easy_setopt");
     }
 
@@ -352,7 +335,7 @@ class CurlHttpRequest {
                 logger(ss.str());
             }
 
-            curl_easy_reset(curl);
+            curl_easy_reset(curl.get());
 
             CurlSlist reqHeaders;
             for (const auto &kv : defaultHeaders) {
@@ -378,37 +361,43 @@ class CurlHttpRequest {
             }
 
             CurlDetail::checkCurl(
-                curl_easy_setopt(curl, CURLOPT_URL, currentUrl.c_str()),
+                curl_easy_setopt(curl.get(), CURLOPT_URL, currentUrl.c_str()),
                 "CURLOPT_URL");
+            CurlDetail::checkCurl(curl_easy_setopt(curl.get(),
+                                                   CURLOPT_CUSTOMREQUEST,
+                                                   method.c_str()),
+                                  "CURLOPT_CUSTOMREQUEST");
+            CurlDetail::checkCurl(curl_easy_setopt(curl.get(),
+                                                   CURLOPT_WRITEFUNCTION,
+                                                   writeCallback),
+                                  "CURLOPT_WRITEFUNCTION");
             CurlDetail::checkCurl(
-                curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.c_str()),
-                "CURLOPT_CUSTOMREQUEST");
-            CurlDetail::checkCurl(
-                curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback),
-                "CURLOPT_WRITEFUNCTION");
-            CurlDetail::checkCurl(
-                curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBody),
+                curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &responseBody),
                 "CURLOPT_WRITEDATA");
-            CurlDetail::checkCurl(
-                curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerCallback),
-                "CURLOPT_HEADERFUNCTION");
-            CurlDetail::checkCurl(
-                curl_easy_setopt(curl, CURLOPT_HEADERDATA, &responseHeaders),
-                "CURLOPT_HEADERDATA");
+            CurlDetail::checkCurl(curl_easy_setopt(curl.get(),
+                                                   CURLOPT_HEADERFUNCTION,
+                                                   headerCallback),
+                                  "CURLOPT_HEADERFUNCTION");
+            CurlDetail::checkCurl(curl_easy_setopt(curl.get(),
+                                                   CURLOPT_HEADERDATA,
+                                                   &responseHeaders),
+                                  "CURLOPT_HEADERDATA");
 
             (args(*this), ...);
 
-            CurlDetail::checkCurl(
-                curl_easy_setopt(curl, CURLOPT_HTTPHEADER, reqHeaders.get()),
-                "CURLOPT_HTTPHEADER");
+            CurlDetail::checkCurl(curl_easy_setopt(curl.get(),
+                                                   CURLOPT_HTTPHEADER,
+                                                   reqHeaders.get()),
+                                  "CURLOPT_HTTPHEADER");
 
-            res = curl_easy_perform(curl);
+            res = curl_easy_perform(curl.get());
 
             if (res == CURLE_OK) {
                 long status = 0;
-                CurlDetail::checkCurl(
-                    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status),
-                    "CURLINFO_RESPONSE_CODE");
+                CurlDetail::checkCurl(curl_easy_getinfo(curl.get(),
+                                                        CURLINFO_RESPONSE_CODE,
+                                                        &status),
+                                      "CURLINFO_RESPONSE_CODE");
                 responseCode = static_cast<int>(status);
             }
 
@@ -539,21 +528,21 @@ class CurlHttpRequest {
     buildQueryString(const std::map<std::string, std::string> &params) const;
 
     // cURL Handle and Data
-    CURL *curl;
+    CurlDetail::curlraii_t curl;
     std::string responseBody;
     std::map<std::string, std::string> responseHeaders;
-    int responseCode = 0;
+    int responseCode{0};
     std::vector<std::pair<std::string, std::string>> defaultHeaders;
-    CurlSlist *activeHeaders = nullptr;
-    std::unique_ptr<CurlMime> mime;
+    CurlSlist *activeHeaders{nullptr};
+    CurlDetail::curlmimeraii_t mime;
     std::string currentUrl;
 
     std::function<void(const std::string &)> logger;
-    int maxRetries = 0;
-    long retryDelay = 1000; // Default 1 second
-    bool followRedirects = true;
-    long maxRedirects = 5;
-    bool verifySsl = true;
+    int maxRetries{0};
+    long retryDelay{1000}; // Default 1 second
+    bool followRedirects{true};
+    long maxRedirects{5};
+    bool verifySsl{true};
     std::optional<long> defaultTimeout;
 
   private:
@@ -576,11 +565,12 @@ struct Json {
     void operator()(CurlHttpRequest &request) const {
         request.setHeader("Content-Type", "application/json");
 
+        CurlDetail::checkCurl(curl_easy_setopt(request.curl.get(),
+                                               CURLOPT_POSTFIELDS,
+                                               body.c_str()),
+                              "CURLOPT_POSTFIELDS");
         CurlDetail::checkCurl(
-            curl_easy_setopt(request.curl, CURLOPT_POSTFIELDS, body.c_str()),
-            "CURLOPT_POSTFIELDS");
-        CurlDetail::checkCurl(
-            curl_easy_setopt(request.curl, CURLOPT_POSTFIELDSIZE_LARGE,
+            curl_easy_setopt(request.curl.get(), CURLOPT_POSTFIELDSIZE_LARGE,
                              static_cast<curl_off_t>(body.size())),
             "CURLOPT_POSTFIELDSIZE_LARGE");
     }
@@ -616,14 +606,15 @@ template <class ContiguousContainer = std::vector<uint8_t>> struct RawData {
           contentType(std::move(contentType)) {}
 
     template <class T, std::size_t Extent>
-        requires(!std::convertible_to<std::span<T, Extent>, ContiguousContainer>)
+        requires(!std::convertible_to<std::span<T, Extent>,
+                                      ContiguousContainer>)
     RawData(std::span<T, Extent> span, std::string contentType = "")
         : body(std::begin(span), std::end(span)),
           contentType(std::move(contentType)) {}
 
     template <class T, std::size_t N>
-        requires(
-            !std::convertible_to<const std::array<T, N> &, ContiguousContainer>)
+        requires(!std::convertible_to<const std::array<T, N> &,
+                                      ContiguousContainer>)
     RawData(const std::array<T, N> &arr, std::string contentType = "")
         : body(std::begin(arr), std::end(arr)),
           contentType(std::move(contentType)) {}
@@ -636,11 +627,11 @@ template <class ContiguousContainer = std::vector<uint8_t>> struct RawData {
     void operator()(CurlHttpRequest &request) const {
         const auto byteSize =
             body.size() * sizeof(typename ContiguousContainer::value_type);
+        CurlDetail::checkCurl(curl_easy_setopt(request.curl.get(),
+                                               CURLOPT_POSTFIELDS, body.data()),
+                              "CURLOPT_POSTFIELDS");
         CurlDetail::checkCurl(
-            curl_easy_setopt(request.curl, CURLOPT_POSTFIELDS, body.data()),
-            "CURLOPT_POSTFIELDS");
-        CurlDetail::checkCurl(
-            curl_easy_setopt(request.curl, CURLOPT_POSTFIELDSIZE_LARGE,
+            curl_easy_setopt(request.curl.get(), CURLOPT_POSTFIELDSIZE_LARGE,
                              static_cast<curl_off_t>(byteSize)),
             "CURLOPT_POSTFIELDSIZE_LARGE");
 
@@ -663,11 +654,12 @@ struct Form {
     void operator()(CurlHttpRequest &request) const {
         request.setHeader("Content-Type", "application/x-www-form-urlencoded");
 
+        CurlDetail::checkCurl(curl_easy_setopt(request.curl.get(),
+                                               CURLOPT_POSTFIELDS,
+                                               body.c_str()),
+                              "CURLOPT_POSTFIELDS");
         CurlDetail::checkCurl(
-            curl_easy_setopt(request.curl, CURLOPT_POSTFIELDS, body.c_str()),
-            "CURLOPT_POSTFIELDS");
-        CurlDetail::checkCurl(
-            curl_easy_setopt(request.curl, CURLOPT_POSTFIELDSIZE_LARGE,
+            curl_easy_setopt(request.curl.get(), CURLOPT_POSTFIELDSIZE_LARGE,
                              static_cast<curl_off_t>(body.size())),
             "CURLOPT_POSTFIELDSIZE_LARGE");
     }
@@ -762,11 +754,12 @@ struct Files {
         }
 
         if (!request.mime) {
-            request.mime = std::make_unique<CurlMime>(request.curl);
+            request.mime =
+                CurlDetail::curlmimeraii_t(curl_mime_init(request.curl.get()));
         }
 
         for (const auto &file : files) {
-            curl_mimepart *part = curl_mime_addpart(request.mime->get());
+            curl_mimepart *part = curl_mime_addpart(request.mime.get());
             if (!part) {
                 throw std::runtime_error("curl_mime_addpart failed");
             }
@@ -777,8 +770,9 @@ struct Files {
                 "curl_mime_filedata");
         }
 
-        CurlDetail::checkCurl(curl_easy_setopt(request.curl, CURLOPT_MIMEPOST,
-                                               request.mime->get()),
+        CurlDetail::checkCurl(curl_easy_setopt(request.curl.get(),
+                                               CURLOPT_MIMEPOST,
+                                               request.mime.get()),
                               "CURLOPT_MIMEPOST");
     }
 
@@ -799,7 +793,7 @@ struct Cert {
     Cert &operator=(Cert &&) = default;
     void operator()(CurlHttpRequest &request) const {
         CurlDetail::checkCurl(
-            curl_easy_setopt(request.curl, CURLOPT_SSLCERT, cert.c_str()),
+            curl_easy_setopt(request.curl.get(), CURLOPT_SSLCERT, cert.c_str()),
             "CURLOPT_SSLCERT");
     }
 
@@ -822,7 +816,7 @@ struct Params {
         const char sep = base.find('?') != std::string::npos ? '&' : '?';
         request.currentUrl = base + sep + query + frag;
 
-        CurlDetail::checkCurl(curl_easy_setopt(request.curl, CURLOPT_URL,
+        CurlDetail::checkCurl(curl_easy_setopt(request.curl.get(), CURLOPT_URL,
                                                request.currentUrl.c_str()),
                               "CURLOPT_URL");
     }
