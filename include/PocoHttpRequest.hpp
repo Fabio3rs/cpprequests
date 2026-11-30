@@ -22,12 +22,16 @@
 #include <Poco/Net/PartSource.h>
 #include <Poco/StreamCopier.h>
 #include <Poco/URI.h>
+#include <algorithm>
+#include <cctype>
 #include <ios>
 #include <map>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+
+#include "Response.hpp"
 
 #ifdef CPPREQUEST_ENABLE_NLOHMANN_JSON
 #include <nlohmann/json.hpp> // For JSON support
@@ -70,22 +74,40 @@ class PocoHttpRequest {
     }
 #endif
 
+    HttpResponse getResponse() const {
+        HttpResponse resp;
+        resp.status = responseCode;
+        resp.text = responseBody;
+        for (const auto &header : response) {
+            resp.headers.emplace(header.first, header.second);
+        }
+        return resp;
+    }
+
     PocoHttpRequest &
     setHeaders(const std::multimap<std::string, std::string> &headers) {
         for (const auto &header : headers) {
-            request.set(header.first, header.second);
+            setHeader(header.first, header.second);
         }
         return *this;
     }
 
     PocoHttpRequest &setHeader(const std::string &key,
                                const std::string &value) {
-        request.set(key, value);
+        if (!inRequest) {
+            defaultHeaders.emplace(key, value);
+        }
+        httpRequest.set(key, value);
         return *this;
     }
 
     PocoHttpRequest &setTimeout(long seconds) {
-        timeout = Poco::Timespan(seconds, 0);
+        Poco::Timespan ts(seconds, 0);
+        if (!inRequest) {
+            defaultTimeout = ts;
+            hasDefaultTimeout = true;
+        }
+        timeout = ts;
 
         if (session) {
             session->setTimeout(timeout);
@@ -93,75 +115,138 @@ class PocoHttpRequest {
         return *this;
     }
 
+    PocoHttpRequest &setFollowRedirects(bool enable, int max = 5) {
+        followRedirects = enable;
+        maxRedirects = max;
+        return *this;
+    }
+
     PocoHttpRequest &setFilesAndForm(PocoRequestArgs::Files *files,
                                      PocoRequestArgs::Form *form);
 
     template <class Fun, typename... Args>
-    auto sendRequest(Fun convertRet, const std::string &method,
-                     const std::string &url, Args &&...args)
-        -> decltype(convertRet(*this, "responseBody", 0)) {
-        responseBody.clear();
-        response.clear();
-        PocoRequestArgs::Form *form = nullptr;
-        PocoRequestArgs::Files *files = nullptr;
+    decltype(auto) sendRequest(Fun convertRet, const std::string &method,
+                               const std::string &url, Args &&...args) {
+        std::string currentUrl = url;
+        std::string currentMethod = method;
+        int redirectsRemaining = maxRedirects;
+        responseCode = 0;
 
-        if constexpr (std::tuple_size<std::tuple<Args...>>::value > 0) {
-            (
-                [&](auto &arg) {
-                    using T = std::decay_t<decltype(arg)>;
-                    if constexpr (std::is_same_v<T, PocoRequestArgs::Form>) {
-                        form = &arg;
-                    } else if constexpr (std::is_same_v<
-                                             T, PocoRequestArgs::Files>) {
-                        files = &arg;
-                    } else {
-                        /**/
-                    }
-                }(args),
-                ...);
-        }
+        while (true) {
+            responseBody.clear();
+            response.clear();
+            responseCode = 0;
+            filesHandledForm = false;
+            httpRequest = Poco::Net::HTTPRequest{};
+            for (const auto &header : defaultHeaders) {
+                httpRequest.set(header.first, header.second);
+            }
 
-        Poco::URI uri(url);
+            PocoRequestArgs::Form *form = nullptr;
+            PocoRequestArgs::Files *files = nullptr;
 
-        if (!session || (uri.getHost() != session->getHost() ||
-                         uri.getPort() != session->getPort())) {
-            if (uri.getScheme() == "https") {
-                session = std::make_unique<Poco::Net::HTTPSClientSession>();
+            if constexpr (std::tuple_size<std::tuple<Args...>>::value > 0) {
+                (
+                    [&](auto &arg) {
+                        using T = std::decay_t<decltype(arg)>;
+                        if constexpr (std::is_same_v<T,
+                                                     PocoRequestArgs::Form>) {
+                            form = &arg;
+                        } else if constexpr (std::is_same_v<
+                                                 T, PocoRequestArgs::Files>) {
+                            files = &arg;
+                        } else {
+                            /**/
+                        }
+                    }(args),
+                    ...);
+            }
+
+            Poco::URI uri(currentUrl);
+            const std::string scheme = uri.getScheme();
+            if (scheme != "http" && scheme != "https") {
+                throw std::invalid_argument("Unsupported URI scheme: " +
+                                            scheme);
+            }
+
+            if (!session || scheme != sessionScheme ||
+                uri.getHost() != session->getHost() ||
+                uri.getPort() != session->getPort()) {
+                if (scheme == "https") {
+                    session = std::make_unique<Poco::Net::HTTPSClientSession>();
+                } else {
+                    session = std::make_unique<Poco::Net::HTTPClientSession>();
+                }
+                sessionScheme = scheme;
+                session->setHost(uri.getHost());
+                session->setPort(uri.getPort());
+            }
+
+            if (hasDefaultTimeout) {
+                timeout = defaultTimeout;
+                session->setTimeout(timeout);
             } else {
-                session = std::make_unique<Poco::Net::HTTPClientSession>();
+                timeout = Poco::Timespan{0};
+            }
+
+            httpRequest.setURI(uri.getPathAndQuery());
+            httpRequest.setMethod(currentMethod);
+
+            struct RequestScope {
+                bool &flag;
+                explicit RequestScope(bool &f) : flag(f) { flag = true; }
+                ~RequestScope() { flag = false; }
+            } scope{inRequest};
+
+            setFilesAndForm(files, form);
+
+            (args(*this), ...);
+
+            try {
+                std::ostream &os = session->sendRequest(httpRequest);
+
+                (args(*this, os), ...);
+
+                response.clear();
+                std::istream &is = session->receiveResponse(response);
+
+                responseCode = response.getStatus();
+
+                Poco::StreamCopier::copyToString(is, responseBody);
+            } catch (const Poco::Exception &ex) {
+                throw std::runtime_error("Poco HTTP error: " +
+                                         ex.displayText());
+            }
+
+            const bool isRedirect = responseCode >= 300 && responseCode < 400 &&
+                                    response.has("Location");
+
+            if (followRedirects && isRedirect && currentMethod == "GET" &&
+                redirectsRemaining-- > 0) {
+                Poco::URI location(response.get("Location"));
+                if (location.isRelative()) {
+                    uri.resolve(location);
+                    currentUrl = uri.toString();
+                } else {
+                    currentUrl = location.toString();
+                }
+                continue;
+            }
+
+            if constexpr (std::is_invocable_v<Fun, PocoHttpRequest &,
+                                              std::string &, int>) {
+                return convertRet(*this, responseBody, responseCode);
+            } else {
+                return convertRet(responseBody, responseCode);
             }
         }
+    }
 
-        session->setTimeout(timeout);
-
-        session->setHost(uri.getHost());
-        session->setPort(uri.getPort());
-
-        request.setURI(uri.getPathAndQuery());
-        request.setMethod(method);
-
-        setFilesAndForm(files, form);
-
-        (args(*this), ...);
-
-        try {
-            std::ostream &os = session->sendRequest(request);
-
-            (args(*this, os), ...);
-
-            response.clear();
-            std::istream &is = session->receiveResponse(response);
-
-            responseCode = response.getStatus();
-
-            Poco::StreamCopier::copyToString(is, responseBody);
-
-            return convertRet(*this, responseBody, responseCode);
-        } catch (const Poco::Exception &ex) {
-            throw std::runtime_error("Poco HTTP error: " + ex.displayText());
-        }
-
-        /* unreachable */
+    template <typename... Args>
+    HttpResponse request(const std::string &method, const std::string &url,
+                         Args &&...args) {
+        sendRequest(defaultConvert, method, url, std::forward<Args>(args)...);
+        return getResponse();
     }
 
     static const std::string &defaultConvert(PocoHttpRequest & /*ununsed*/,
@@ -200,51 +285,69 @@ class PocoHttpRequest {
                            std::forward<Args>(args)...);
     }
 
-    template <class Fun, typename... Args,
-              typename = std::enable_if_t<
-                  std::is_invocable_v<Fun, std::string &, int>>>
+    template <
+        class Fun, typename... Args,
+        typename = std::enable_if_t<
+            std::is_invocable_v<Fun, std::string &, int> ||
+            std::is_invocable_v<Fun, PocoHttpRequest &, std::string &, int>>>
     auto get(Fun convertRet, const std::string &url, Args &&...args) {
         return sendRequest(convertRet, "GET", url, std::forward<Args>(args)...);
     }
 
-    template <class Fun, typename... Args,
-              typename = std::enable_if_t<
-                  std::is_invocable_v<Fun, std::string &, int>>>
+    template <
+        class Fun, typename... Args,
+        typename = std::enable_if_t<
+            std::is_invocable_v<Fun, std::string &, int> ||
+            std::is_invocable_v<Fun, PocoHttpRequest &, std::string &, int>>>
     auto post(Fun convertRet, const std::string &url, Args &&...args) {
         return sendRequest(convertRet, "POST", url,
                            std::forward<Args>(args)...);
     }
 
-    template <class Fun, typename... Args,
-              typename = std::enable_if_t<
-                  std::is_invocable_v<Fun, std::string &, int>>>
+    template <
+        class Fun, typename... Args,
+        typename = std::enable_if_t<
+            std::is_invocable_v<Fun, std::string &, int> ||
+            std::is_invocable_v<Fun, PocoHttpRequest &, std::string &, int>>>
     auto put(Fun convertRet, const std::string &url, Args &&...args) {
         return sendRequest(convertRet, "PUT", url, std::forward<Args>(args)...);
     }
 
-    template <class Fun, typename... Args,
-              typename = std::enable_if_t<
-                  std::is_invocable_v<Fun, std::string &, int>>>
+    template <
+        class Fun, typename... Args,
+        typename = std::enable_if_t<
+            std::is_invocable_v<Fun, std::string &, int> ||
+            std::is_invocable_v<Fun, PocoHttpRequest &, std::string &, int>>>
     auto patch(Fun convertRet, const std::string &url, Args &&...args) {
         return sendRequest(convertRet, "PATCH", url,
                            std::forward<Args>(args)...);
     }
 
-    template <class Fun, typename... Args,
-              typename = std::enable_if_t<
-                  std::is_invocable_v<Fun, std::string &, int>>>
+    template <
+        class Fun, typename... Args,
+        typename = std::enable_if_t<
+            std::is_invocable_v<Fun, std::string &, int> ||
+            std::is_invocable_v<Fun, PocoHttpRequest &, std::string &, int>>>
     auto delete_(Fun convertRet, const std::string &url, Args &&...args) {
         return sendRequest(convertRet, "DELETE", url,
                            std::forward<Args>(args)...);
     }
 
     std::unique_ptr<Poco::Net::HTTPClientSession> session;
-    Poco::Net::HTTPRequest request;
+    std::string sessionScheme;
+    Poco::Net::HTTPRequest httpRequest;
     Poco::Net::HTTPResponse response;
     std::string responseBody;
+    std::multimap<std::string, std::string> defaultHeaders;
     Poco::Timespan timeout{0};
+    Poco::Timespan defaultTimeout{0};
+    bool hasDefaultTimeout = false;
+    bool inRequest = false;
+    bool filesHandledForm = false;
 
     int responseCode = 0;
+    bool followRedirects = true;
+    int maxRedirects = 5;
 };
 
 namespace PocoRequestArgs {
@@ -365,22 +468,28 @@ template <class ContiguousContainer = std::vector<uint8_t>> struct RawData {
 
 struct Form {
     void operator()(PocoHttpRequest &request) const {
+        if (request.filesHandledForm) {
+            return;
+        }
         bool isPatchWithBody = false;
-        if (request.request.getMethod() == "PATCH") {
+        if (request.httpRequest.getMethod() == "PATCH") {
             isPatchWithBody = true;
 
             // Workaround: Poco does not support PATCH with body
-            request.request.setMethod("POST");
+            request.httpRequest.setMethod("POST");
         }
 
-        form.prepareSubmit(request.request);
+        form.prepareSubmit(request.httpRequest);
 
         if (isPatchWithBody) {
-            request.request.setMethod("PATCH");
+            request.httpRequest.setMethod("PATCH");
         }
     }
 
-    void operator()(PocoHttpRequest & /*ununsed*/, std::ostream &os) const {
+    void operator()(PocoHttpRequest &request, std::ostream &os) const {
+        if (request.filesHandledForm) {
+            return;
+        }
         form.write(os);
     }
 
@@ -400,7 +509,7 @@ struct Files {
 
         Poco::Net::HTMLForm &form =
             *std::get<std::unique_ptr<Poco::Net::HTMLForm>>(formVar);
-        form.prepareSubmit(request.request);
+        form.prepareSubmit(request.httpRequest);
     }
 
     void operator()(PocoHttpRequest & /*ununsed*/, std::ostream &os) {
@@ -452,6 +561,9 @@ struct Timeout {
         request.setTimeout(timeout);
     }
 
+    void operator()(PocoHttpRequest & /*unused*/,
+                    std::ostream & /*unused*/) const {}
+
     long timeout;
 
 #if __cplusplus >= 201703L
@@ -469,28 +581,32 @@ struct KeepAlive {
 
 #if __cplusplus >= 201703L
     KeepAlive(std::chrono::seconds idle, std::chrono::seconds interval)
-        : keepIdle(idle.count()), keepInterval(interval.count()) {}
+        : keepIdle(idle.count(), 0), keepInterval(interval.count(), 0) {}
 #endif
 
     void operator()(PocoHttpRequest &request) const {
         // Set Keep-Alive headers
-        request.request.set("Connection", "keep-alive");
+        request.httpRequest.set("Connection", "keep-alive");
 
         if (request.session) {
             request.session->setKeepAlive(true);
         }
+    }
 
-        // Note: If you need to configure socket options for keep-alive,
-        // it must be done at the socket level:
+    void operator()(PocoHttpRequest &request, std::ostream & /*unused*/) const {
+#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL)
         if (request.session) {
             auto socket = dynamic_cast<Poco::Net::StreamSocket *>(
                 &request.session->socket());
-            if (socket) {
+            if (socket && socket->impl() && socket->impl()->initialized()) {
                 Poco::Net::SocketImpl *impl = socket->impl();
                 impl->setOption(IPPROTO_TCP, TCP_KEEPIDLE, keepIdle);
                 impl->setOption(IPPROTO_TCP, TCP_KEEPINTVL, keepInterval);
             }
         }
+#else
+        (void)request;
+#endif
     }
 
     Poco::Timespan keepIdle{80L,
@@ -504,19 +620,18 @@ struct KeepAlive {
 inline PocoHttpRequest &
 PocoHttpRequest::setFilesAndForm(PocoRequestArgs::Files *files,
                                  PocoRequestArgs::Form *form) {
-    if (files && form) {
-        files->formVar = form;
-        form->form.setEncoding("multipart/form-data");
-        for (const auto &file : files->files) {
-            form->form.addPart(file.name,
-                               new Poco::Net::FilePartSource(file.filename));
-        }
-    } else if (files) {
+    if (files && !files->files.empty()) {
         files->formVar =
             std::make_unique<Poco::Net::HTMLForm>("multipart/form-data");
 
         Poco::Net::HTMLForm &pocoForm =
             *std::get<std::unique_ptr<Poco::Net::HTMLForm>>(files->formVar);
+        if (form) {
+            filesHandledForm = true;
+            for (const auto &kv : form->form) {
+                pocoForm.set(kv.first, kv.second);
+            }
+        }
         for (const auto &file : files->files) {
             pocoForm.addPart(file.name,
                              new Poco::Net::FilePartSource(file.filename));

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Response.hpp"
+
 #ifdef PREFER_POCO
 #include "PocoHttpRequest.hpp"
 

@@ -32,8 +32,8 @@ if(ENABLE_TESTS)
     endif()
 endif()
 
-find_library(CURL_LIBRARY curl)
-find_package(Poco COMPONENTS Crypto JSON Redis Net NetSSL)
+find_package(CURL REQUIRED)
+find_package(Poco COMPONENTS Crypto JSON Net NetSSL)
 
 # if include/nlohmann/json.hpp exists, enable it
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/nlohmann/json.hpp")
@@ -41,8 +41,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/nlohmann/json.hpp")
 endif()
 
 if(ENABLE_SANITIZERS)
-    add_compile_options(-fno-omit-frame-pointer -fsanitize=address -fsanitize=alignment -fsanitize=bool -fsanitize=bounds -fsanitize=enum -fsanitize=float-cast-overflow -fsanitize=float-divide-by-zero -fsanitize=integer-divide-by-zero -fsanitize=leak -fsanitize=nonnull-attribute -fsanitize=pointer-compare -fsanitize=pointer-overflow -fsanitize=pointer-subtract -fsanitize=return -fsanitize=returns-nonnull-attribute -fsanitize=shift -fsanitize=signed-integer-overflow -fsanitize=undefined -fsanitize=unreachable -fsanitize=vla-bound -fsanitize=vptr -g)
-    add_link_options(-fno-omit-frame-pointer -fsanitize=address -fsanitize=alignment -fsanitize=bool -fsanitize=bounds -fsanitize=enum -fsanitize=float-cast-overflow -fsanitize=float-divide-by-zero -fsanitize=integer-divide-by-zero -fsanitize=leak -fsanitize=nonnull-attribute -fsanitize=pointer-compare -fsanitize=pointer-overflow -fsanitize=pointer-subtract -fsanitize=return -fsanitize=returns-nonnull-attribute -fsanitize=shift -fsanitize=signed-integer-overflow -fsanitize=undefined -fsanitize=unreachable -fsanitize=vla-bound -fsanitize=vptr -g)
+    add_compile_options(-fno-omit-frame-pointer -fsanitize=address -fsanitize=alignment -fsanitize=bool -fsanitize=bounds -fsanitize=enum -fsanitize=float-cast-overflow -fsanitize=float-divide-by-zero -fsanitize=integer-divide-by-zero -fsanitize=nonnull-attribute -fsanitize=pointer-compare -fsanitize=pointer-overflow -fsanitize=pointer-subtract -fsanitize=return -fsanitize=returns-nonnull-attribute -fsanitize=shift -fsanitize=signed-integer-overflow -fsanitize=undefined -fsanitize=unreachable -fsanitize=vla-bound -fsanitize=vptr -g)
+    add_link_options(-fno-omit-frame-pointer -fsanitize=address -fsanitize=alignment -fsanitize=bool -fsanitize=bounds -fsanitize=enum -fsanitize=float-cast-overflow -fsanitize=float-divide-by-zero -fsanitize=integer-divide-by-zero -fsanitize=nonnull-attribute -fsanitize=pointer-compare -fsanitize=pointer-overflow -fsanitize=pointer-subtract -fsanitize=return -fsanitize=returns-nonnull-attribute -fsanitize=shift -fsanitize=signed-integer-overflow -fsanitize=undefined -fsanitize=unreachable -fsanitize=vla-bound -fsanitize=vptr -g)
 
     if(${CMAKE_CXX_COMPILER_ID} STREQUAL "Clang")
         message(STATUS "Setting Clang sanitize flags")
@@ -75,10 +75,13 @@ filter_out(EXCLUDE_FILES SOURCES)
 message(STATUS "Sources: ${SOURCES}")
 
 add_library(CppRequests_lib STATIC ${SOURCES})
+add_library(cpprequests::cpprequests ALIAS CppRequests_lib)
+target_include_directories(CppRequests_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(CppRequests_lib PUBLIC CURL::libcurl ${Poco_LIBRARIES})
 
 # Add executable
 add_executable(CppRequests "src/main.cpp")
-target_link_libraries(CppRequests CppRequests_lib ${CURL_LIBRARY} ${Poco_LIBRARIES})
+target_link_libraries(CppRequests CppRequests_lib)
 
 if(ENABLE_TESTS)
     add_subdirectory(tests)
