@@ -18,7 +18,7 @@ TEST(StabilizationUnit, CurlBuilderAndMove) {
                    .build();
 
     CurlHttpRequest moved(std::move(req));
-    moved.get("http://localhost:5000/get");
+    moved.get("http://127.0.0.1:5000/get");
     EXPECT_EQ(moved.getResponseCode(), 200);
     const auto json = moved.getResponseJson();
     EXPECT_EQ(json["headers"]["X-Default"].get<std::string>(), "1");
@@ -57,14 +57,14 @@ TEST(StabilizationHttp, CurlRequestIsolationPostJsonThenGet) {
     CurlHttpRequest req;
 
     const auto postResp =
-        req.request("POST", "http://localhost:5000/post",
+        req.request("POST", "http://127.0.0.1:5000/post",
                     Json(nlohmann::json{{"key", "value"}}),
                     Headers{{{"X-Temp-Header", "only-once"}}});
     EXPECT_EQ(postResp.status, 200);
     EXPECT_TRUE(postResp.ok());
     EXPECT_EQ(postResp.header("content-type").value_or(""), "application/json");
 
-    const auto getResp = req.request("GET", "http://localhost:5000/get");
+    const auto getResp = req.request("GET", "http://127.0.0.1:5000/get");
     EXPECT_EQ(getResp.status, 200);
     const auto json = getResp.json();
     EXPECT_EQ(json["method"].get<std::string>(), "GET");
@@ -77,10 +77,10 @@ TEST(StabilizationHttp, CurlRequestIsolationMultipartThenGet) {
     CurlHttpRequest req;
 
     Files::File file = {"testserver.py", CURSOURCEDIR "/testserver.py"};
-    req.post("http://localhost:5000/post", Files{{file}});
+    req.post("http://127.0.0.1:5000/post", Files{{file}});
     EXPECT_EQ(req.getResponseCode(), 200);
 
-    req.get("http://localhost:5000/get");
+    req.get("http://127.0.0.1:5000/get");
     EXPECT_EQ(req.getResponseCode(), 200);
     const auto json = req.getResponseJson();
     EXPECT_EQ(json["method"].get<std::string>(), "GET");
@@ -92,7 +92,7 @@ TEST(StabilizationHttp, CurlParamsUrlEncodingAndFragment) {
     CurlHttpRequest req;
 
     const auto resp = req.request(
-        "GET", "http://localhost:5000/get?existing=1#section",
+        "GET", "http://127.0.0.1:5000/get?existing=1#section",
         Params{{{"search", "A & B"}, {"city", "São Paulo"}, {"empty", ""}}});
     EXPECT_EQ(resp.status, 200);
     const auto json = resp.json();
@@ -106,13 +106,13 @@ TEST(StabilizationHttp, PocoRequestIsolationAndArgs) {
     using namespace PocoRequestArgs;
     PocoHttpRequest req;
 
-    const auto postResp = req.request("POST", "http://localhost:5000/post",
+    const auto postResp = req.request("POST", "http://127.0.0.1:5000/post",
                                       Json(nlohmann::json{{"key", "value"}}),
                                       Headers{{{"X-Temp-Header", "only-once"}}},
                                       Timeout{5}, KeepAlive{});
     EXPECT_EQ(postResp.status, 200);
 
-    const auto getResp = req.request("GET", "http://localhost:5000/get");
+    const auto getResp = req.request("GET", "http://127.0.0.1:5000/get");
     EXPECT_EQ(getResp.status, 200);
     const auto json = getResp.json();
     EXPECT_EQ(json["method"].get<std::string>(), "GET");
@@ -124,7 +124,7 @@ TEST(StabilizationHttp, PocoTwoArgCallbackWorks) {
     PocoHttpRequest req;
     const auto status =
         req.get([](std::string & /*body*/, int code) { return code; },
-                "http://localhost:5000/get");
+                "http://127.0.0.1:5000/get");
     EXPECT_EQ(status, 200);
 }
 
@@ -135,7 +135,7 @@ TEST(StabilizationHttp, PocoFilesWithFormDoesNotMutateCallerForm) {
     Poco::Net::HTMLForm form;
     form.set("key", "value");
 
-    req.post("http://localhost:5000/post", Files{{file}}, Form{form});
+    req.post("http://127.0.0.1:5000/post", Files{{file}}, Form{form});
     EXPECT_EQ(req.getResponseCode(), 200);
     // Caller's form should still be usable as a plain URL-encoded form
     EXPECT_EQ(form.getEncoding(), Poco::Net::HTMLForm::ENCODING_URL);

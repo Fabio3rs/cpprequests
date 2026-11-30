@@ -9,7 +9,7 @@ class TemplatedRequests : public ::testing::Test {
 };
 
 template <class T> void getRequest(T &request) {
-    const std::string url = "http://localhost:5000/get";
+    const std::string url = "http://127.0.0.1:5000/get";
     request.get(url);
     EXPECT_EQ(request.getResponseCode(), 200);
     const auto response = request.getResponseJson();
@@ -17,7 +17,7 @@ template <class T> void getRequest(T &request) {
 }
 
 template <class Json, class T> void postRequestJson(T &request) {
-    const std::string url = "http://localhost:5000/post";
+    const std::string url = "http://127.0.0.1:5000/post";
     nlohmann::json jsonData = {{"key", "value"}};
     request.post(url, Json(jsonData));
     EXPECT_EQ(request.getResponseCode(), 200);

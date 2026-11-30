@@ -43,32 +43,32 @@ I am adding new features and improvements as I find time, but I would appreciate
 ### GET Request
 ```cpp
 PocoHttpRequest request;  // or CurlHttpRequest
-request.get("http://localhost:5000/get");
+request.get("http://127.0.0.1:5000/get");
 auto response = request.getResponseJson();
 ```
 
 ### POST with JSON
 ```cpp
 nlohmann::json data = {{"key", "value"}};
-request.post("http://localhost:5000/post", PocoRequestArgs::Json(data));
+request.post("http://127.0.0.1:5000/post", PocoRequestArgs::Json(data));
 ```
 
 ### PUT with Raw Data
 ```cpp
-request.put("http://localhost:5000/put",
+request.put("http://127.0.0.1:5000/put",
             PocoRequestArgs::RawData{"raw content", "text/plain"});
 ```
 
 ### File Upload
 ```cpp
 PocoRequestArgs::Files::File file = {"filename.txt", "/path/to/file.txt"};
-request.post("http://localhost:5000/upload", PocoRequestArgs::Files{{file}});
+request.post("http://127.0.0.1:5000/upload", PocoRequestArgs::Files{{file}});
 ```
 
 ### Custom Headers
 ```cpp
 request.get(
-    "http://localhost:5000/get",
+    "http://127.0.0.1:5000/get",
     PocoRequestArgs::Headers{{{"X-Custom-Header", "header-value"}}}
 );
 ```

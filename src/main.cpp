@@ -6,7 +6,7 @@ int main() {
 
     HttpRequest request;
 
-    request.get("http://localhost:5000/get");
+    request.get("http://127.0.0.1:5000/get");
 
     auto response = request.getResponseJson();
 
