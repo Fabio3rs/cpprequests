@@ -2,7 +2,13 @@
 #include "CurlHttpRequest.hpp"
 #include "PocoHttpRequest.hpp"
 #include <Poco/Net/HTMLForm.h>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
+#include <sstream>
+#include <stop_token>
+#include <thread>
 #include <type_traits>
 
 static_assert(!std::is_copy_constructible_v<CurlHttpRequest>);
@@ -139,4 +145,342 @@ TEST(StabilizationHttp, PocoFilesWithFormDoesNotMutateCallerForm) {
     EXPECT_EQ(req.getResponseCode(), 200);
     // Caller's form should still be usable as a plain URL-encoded form
     EXPECT_EQ(form.getEncoding(), Poco::Net::HTMLForm::ENCODING_URL);
+}
+
+TEST(StabilizationUnit, CurlTimeoutValidation) {
+    using namespace CurlRequestArgs;
+    CurlHttpRequest req;
+
+    EXPECT_THROW(req.setTimeout(std::chrono::milliseconds(-1)),
+                 std::invalid_argument);
+    EXPECT_THROW(ConnectTimeout{std::chrono::milliseconds(-5)}(req),
+                 std::invalid_argument);
+    EXPECT_THROW((LowSpeedTimeout{-1, std::chrono::seconds(5)}(req)),
+                 std::invalid_argument);
+    EXPECT_THROW((LowSpeedTimeout{10, std::chrono::seconds(-1)}(req)),
+                 std::invalid_argument);
+}
+
+TEST(StabilizationHttp, CurlTimeoutMillisecondsAndIsolation) {
+    using namespace CurlRequestArgs;
+    CurlHttpRequest req;
+
+    try {
+        req.get("http://127.0.0.1:5000/timeout_test",
+                Timeout{std::chrono::milliseconds(300)});
+        FAIL() << "Expected CurlError on timeout";
+    } catch (const CurlError &ex) {
+        EXPECT_EQ(ex.code(), CURLE_OPERATION_TIMEDOUT);
+    }
+
+    const auto resp =
+        req.request("GET", "http://127.0.0.1:5000/get",
+                    ConnectTimeout{std::chrono::milliseconds(500)},
+                    LowSpeedTimeout{1, std::chrono::seconds(5)});
+    EXPECT_EQ(resp.status, 200);
+}
+
+TEST(StabilizationHttp, PocoTimeoutMillisecondsAndConnectTimeout) {
+    using namespace PocoRequestArgs;
+    PocoHttpRequest req;
+
+    EXPECT_THROW(req.get("http://127.0.0.1:5000/timeout_test",
+                         Timeout{std::chrono::milliseconds(300)}),
+                 std::runtime_error);
+
+    PocoHttpRequest okReq;
+    const auto resp =
+        okReq.request("GET", "http://127.0.0.1:5000/get",
+                      ConnectTimeout{std::chrono::milliseconds(500)},
+                      Timeout{std::chrono::milliseconds(2000)});
+    EXPECT_EQ(resp.status, 200);
+}
+
+TEST(StabilizationHttp, CurlOnDataStreamsWithoutAccumulationAndIsolates) {
+    using namespace CurlRequestArgs;
+    CurlHttpRequest req;
+
+    std::string collected;
+    const auto streamResp = req.request(
+        "GET", "http://127.0.0.1:5000/stream",
+        OnData{[&](std::string_view chunk) { collected.append(chunk); }});
+
+    EXPECT_EQ(streamResp.status, 200);
+    EXPECT_TRUE(streamResp.text.empty());
+    EXPECT_EQ(collected, "chunk-0\nchunk-1\nchunk-2\nchunk-3\nchunk-4\n");
+
+    const auto normalResp = req.request("GET", "http://127.0.0.1:5000/get");
+    EXPECT_EQ(normalResp.status, 200);
+    EXPECT_FALSE(normalResp.text.empty());
+}
+
+TEST(StabilizationHttp, CurlOnDataStopAndExceptionSafety) {
+    using namespace CurlRequestArgs;
+    CurlHttpRequest req;
+
+    std::string partial;
+    const auto stoppedResp = req.request("GET", "http://127.0.0.1:5000/stream",
+                                         OnData{[&](std::string_view chunk) {
+                                             partial.append(chunk);
+                                             return StreamControl::Stop;
+                                         }});
+    EXPECT_EQ(stoppedResp.status, 200);
+    EXPECT_FALSE(partial.empty());
+    EXPECT_LT(
+        partial.size(),
+        std::string("chunk-0\nchunk-1\nchunk-2\nchunk-3\nchunk-4\n").size());
+
+    EXPECT_THROW(req.request("GET", "http://127.0.0.1:5000/stream",
+                             OnData{[](std::string_view) {
+                                 throw std::runtime_error("boom-in-callback");
+                             }}),
+                 std::runtime_error);
+
+    const auto recovered = req.request("GET", "http://127.0.0.1:5000/get");
+    EXPECT_EQ(recovered.status, 200);
+}
+
+TEST(StabilizationHttp, PocoOnDataStreamsAndStopsCleanly) {
+    using namespace PocoRequestArgs;
+    PocoHttpRequest req;
+
+    std::string collected;
+    const auto streamResp = req.request(
+        "GET", "http://127.0.0.1:5000/stream",
+        OnData{[&](std::string_view chunk) { collected.append(chunk); }});
+    EXPECT_EQ(streamResp.status, 200);
+    EXPECT_TRUE(streamResp.text.empty());
+    EXPECT_EQ(collected, "chunk-0\nchunk-1\nchunk-2\nchunk-3\nchunk-4\n");
+
+    const auto normalResp = req.request("GET", "http://127.0.0.1:5000/get");
+    EXPECT_EQ(normalResp.status, 200);
+    EXPECT_FALSE(normalResp.text.empty());
+}
+
+TEST(StabilizationUnit, CurlStopTokenAlreadyRequestedAndIdleValidation) {
+    using namespace CurlRequestArgs;
+    CurlHttpRequest req;
+
+    std::stop_source stopSource;
+    stopSource.request_stop();
+
+    try {
+        req.request("GET", "http://127.0.0.1:5000/get",
+                    StopToken{stopSource.get_token()});
+        FAIL() << "Expected CurlError when stop_token is already requested";
+    } catch (const CurlError &ex) {
+        EXPECT_EQ(ex.code(), CURLE_ABORTED_BY_CALLBACK);
+    }
+
+    EXPECT_THROW(req.request("GET", "http://127.0.0.1:5000/get",
+                             IdleTimeout{std::chrono::milliseconds(-10)}),
+                 std::invalid_argument);
+}
+
+TEST(StabilizationHttp, CurlStopTokenCancelsWhileIdle) {
+    using namespace CurlRequestArgs;
+    CurlHttpRequest req;
+    std::stop_source stopSource;
+
+    std::jthread canceller([&](std::stop_token) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        stopSource.request_stop();
+    });
+
+    const auto start = std::chrono::steady_clock::now();
+    try {
+        req.request("GET", "http://127.0.0.1:5000/timeout_test",
+                    StopToken{stopSource.get_token()});
+        FAIL() << "Expected CurlError when stop_token cancels request";
+    } catch (const CurlError &ex) {
+        EXPECT_EQ(ex.code(), CURLE_ABORTED_BY_CALLBACK);
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(elapsed, std::chrono::seconds(3));
+}
+
+TEST(StabilizationHttp, CurlIdleTimeoutExpiresAndResetsOnData) {
+    using namespace CurlRequestArgs;
+    CurlHttpRequest req;
+
+    std::string partial;
+    try {
+        req.request(
+            "GET", "http://127.0.0.1:5000/idle_stream?chunks=2&delay=2.0",
+            IdleTimeout{std::chrono::milliseconds(300)},
+            OnData{[&](std::string_view chunk) { partial.append(chunk); }});
+        FAIL() << "Expected CurlError on idle timeout";
+    } catch (const CurlError &ex) {
+        EXPECT_EQ(ex.code(), CURLE_OPERATION_TIMEDOUT);
+    }
+    EXPECT_EQ(partial, "chunk-0\n");
+
+    std::string full;
+    const auto okResp = req.request(
+        "GET", "http://127.0.0.1:5000/idle_stream?chunks=4&delay=0.15",
+        IdleTimeout{std::chrono::milliseconds(500)},
+        OnData{[&](std::string_view chunk) { full.append(chunk); }});
+    EXPECT_EQ(okResp.status, 200);
+    EXPECT_EQ(full, "chunk-0\nchunk-1\nchunk-2\nchunk-3\n");
+}
+
+TEST(StabilizationUnit, SseParserMixedEndingsEmptyDataAndFields) {
+    std::vector<SseEvent> events;
+    SseParser parser([&](const SseEvent &ev) { events.push_back(ev); });
+
+    parser.feed("data: A\n\ndata: B\r\n\r\n");
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_EQ(events[0].data, "A");
+    EXPECT_EQ(events[1].data, "B");
+
+    events.clear();
+    parser.feed("data:\ndata: x\n\n");
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].data, "\nx");
+
+    events.clear();
+    parser.feed("data:\n\n");
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].data, "");
+
+    events.clear();
+    parser.feed("data: incomplete");
+    EXPECT_TRUE(events.empty());
+}
+
+TEST(StabilizationUnit, SseParserOneByteAtATimeBomAndBufferLimit) {
+    std::vector<SseEvent> events;
+    SseParser parser([&](const SseEvent &ev) { events.push_back(ev); });
+
+    const std::string payload =
+        "\xEF\xBB\xBF: keepalive\r\nevent: delta\nid: 42\nretry: 2500\r\ndata: "
+        "part1\r\ndata: part2\r\n\r\n";
+    for (char ch : payload) {
+        EXPECT_EQ(parser.feed(std::string_view(&ch, 1)),
+                  StreamControl::Continue);
+    }
+
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].event, "delta");
+    EXPECT_EQ(events[0].id, "42");
+    ASSERT_TRUE(events[0].retryMs.has_value());
+    EXPECT_EQ(*events[0].retryMs, 2500);
+    EXPECT_EQ(events[0].data, "part1\npart2");
+
+    SseParser limited([](const SseEvent &) {}, 16);
+    EXPECT_THROW(limited.feed("data: 0123456789abcdef"), std::runtime_error);
+}
+
+TEST(StabilizationHttp, CurlOnSseStreamsAndSkipsHttpErrors) {
+    using namespace CurlRequestArgs;
+    CurlHttpRequest req;
+
+    std::vector<SseEvent> events;
+    const auto okResp =
+        req.request("GET", "http://127.0.0.1:5000/sse",
+                    OnSse{[&](const SseEvent &ev) { events.push_back(ev); }});
+    EXPECT_EQ(okResp.status, 200);
+    ASSERT_EQ(events.size(), 3u);
+    EXPECT_EQ(events[0].event, "start");
+    EXPECT_EQ(events[0].id, "1");
+    ASSERT_TRUE(events[0].retryMs.has_value());
+    EXPECT_EQ(*events[0].retryMs, 1500);
+    EXPECT_EQ(events[0].data, "hello");
+    EXPECT_EQ(events[1].data, "line1\nline2");
+    EXPECT_EQ(events[2].data, "[DONE]");
+
+    events.clear();
+    const auto errResp =
+        req.request("GET", "http://127.0.0.1:5000/sse_error",
+                    OnSse{[&](const SseEvent &ev) { events.push_back(ev); }});
+    EXPECT_EQ(errResp.status, 400);
+    EXPECT_TRUE(events.empty());
+    EXPECT_EQ(errResp.json()["error"].get<std::string>(), "bad request");
+}
+
+TEST(StabilizationHttp, PocoOnSseStreamsAndSkipsHttpErrors) {
+    using namespace PocoRequestArgs;
+    PocoHttpRequest req;
+
+    std::vector<SseEvent> events;
+    const auto okResp =
+        req.request("GET", "http://127.0.0.1:5000/sse",
+                    OnSse{[&](const SseEvent &ev) { events.push_back(ev); }});
+    EXPECT_EQ(okResp.status, 200);
+    ASSERT_EQ(events.size(), 3u);
+    EXPECT_EQ(events[0].event, "start");
+    EXPECT_EQ(events[1].data, "line1\nline2");
+    EXPECT_EQ(events[2].data, "[DONE]");
+
+    events.clear();
+    const auto errResp =
+        req.request("GET", "http://127.0.0.1:5000/sse_error",
+                    OnSse{[&](const SseEvent &ev) { events.push_back(ev); }});
+    EXPECT_EQ(errResp.status, 400);
+    EXPECT_TRUE(events.empty());
+    EXPECT_EQ(errResp.json()["error"].get<std::string>(), "bad request");
+}
+
+TEST(StabilizationHttp, CurlSaveToStreamAndSaveToFile) {
+    using namespace CurlRequestArgs;
+    CurlHttpRequest req;
+
+    std::ostringstream oss;
+    const auto streamResp =
+        req.request("GET", "http://127.0.0.1:5000/stream", SaveToStream{oss});
+    EXPECT_EQ(streamResp.status, 200);
+    EXPECT_TRUE(streamResp.text.empty());
+    EXPECT_EQ(oss.str(), "chunk-0\nchunk-1\nchunk-2\nchunk-3\nchunk-4\n");
+
+    const auto outPath = std::filesystem::temp_directory_path() /
+                         "cpprequests_curl_save_to_file_test.txt";
+    std::filesystem::remove(outPath);
+
+    const auto fileResp =
+        req.request("GET", "http://127.0.0.1:5000/stream", SaveToFile{outPath});
+    EXPECT_EQ(fileResp.status, 200);
+    EXPECT_TRUE(fileResp.text.empty());
+
+    std::ifstream ifs(outPath, std::ios::binary);
+    std::string contents((std::istreambuf_iterator<char>(ifs)),
+                         std::istreambuf_iterator<char>());
+    std::filesystem::remove(outPath);
+    EXPECT_EQ(contents, "chunk-0\nchunk-1\nchunk-2\nchunk-3\nchunk-4\n");
+
+    EXPECT_THROW(
+        req.request("GET", "http://127.0.0.1:5000/stream",
+                    SaveToFile{"/nonexistent_dir_cpprequests/out.txt"}),
+        std::runtime_error);
+}
+
+TEST(StabilizationHttp, PocoSaveToStreamAndSaveToFile) {
+    using namespace PocoRequestArgs;
+    PocoHttpRequest req;
+
+    std::ostringstream oss;
+    const auto streamResp =
+        req.request("GET", "http://127.0.0.1:5000/stream", SaveToStream{oss});
+    EXPECT_EQ(streamResp.status, 200);
+    EXPECT_TRUE(streamResp.text.empty());
+    EXPECT_EQ(oss.str(), "chunk-0\nchunk-1\nchunk-2\nchunk-3\nchunk-4\n");
+
+    const auto outPath = std::filesystem::temp_directory_path() /
+                         "cpprequests_poco_save_to_file_test.txt";
+    std::filesystem::remove(outPath);
+
+    const auto fileResp =
+        req.request("GET", "http://127.0.0.1:5000/stream", SaveToFile{outPath});
+    EXPECT_EQ(fileResp.status, 200);
+    EXPECT_TRUE(fileResp.text.empty());
+
+    std::ifstream ifs(outPath, std::ios::binary);
+    std::string contents((std::istreambuf_iterator<char>(ifs)),
+                         std::istreambuf_iterator<char>());
+    std::filesystem::remove(outPath);
+    EXPECT_EQ(contents, "chunk-0\nchunk-1\nchunk-2\nchunk-3\nchunk-4\n");
+
+    EXPECT_THROW(
+        req.request("GET", "http://127.0.0.1:5000/stream",
+                    SaveToFile{"/nonexistent_dir_cpprequests/out.txt"}),
+        std::runtime_error);
 }

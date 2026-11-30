@@ -1,10 +1,68 @@
 #pragma once
 #include <algorithm>
 #include <cctype>
+#include <concepts>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
+#include <ostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+
+enum class StreamControl { Continue, Stop };
+
+namespace RequestDetail {
+template <class Fn>
+    requires std::invocable<Fn &, std::string_view>
+inline std::function<StreamControl(std::string_view)> makeDataCallback(Fn fn) {
+    using Ret = std::invoke_result_t<Fn &, std::string_view>;
+    if constexpr (std::is_same_v<Ret, StreamControl>) {
+        return std::function<StreamControl(std::string_view)>(std::move(fn));
+    } else {
+        static_assert(std::is_void_v<Ret>,
+                      "OnData callback must return void or StreamControl");
+        return [f = std::move(fn)](std::string_view chunk) mutable {
+            f(chunk);
+            return StreamControl::Continue;
+        };
+    }
+}
+
+inline std::function<StreamControl(std::string_view)>
+makeStreamWriter(std::ostream &out) {
+    return [&out](std::string_view chunk) -> StreamControl {
+        if (!chunk.empty()) {
+            out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+            if (!out) {
+                throw std::runtime_error(
+                    "Failed to write streamed data to output stream");
+            }
+        }
+        return StreamControl::Continue;
+    };
+}
+
+inline std::function<StreamControl(std::string_view)>
+makeFileWriter(const std::filesystem::path &path) {
+    auto file = std::make_shared<std::ofstream>(path, std::ios::binary |
+                                                          std::ios::trunc);
+    if (!file->is_open()) {
+        throw std::runtime_error("Failed to open file for writing: " +
+                                 path.string());
+    }
+    auto inner = makeStreamWriter(*file);
+    return [file,
+            inner = std::move(inner)](std::string_view chunk) -> StreamControl {
+        return inner(chunk);
+    };
+}
+} // namespace RequestDetail
 
 #ifdef CPPREQUEST_ENABLE_NLOHMANN_JSON
 #include <nlohmann/json.hpp>

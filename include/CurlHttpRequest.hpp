@@ -7,6 +7,9 @@
 #include <cctype>
 #include <concepts>
 #include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -16,6 +19,7 @@
 #include <span>
 #include <sstream>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -31,7 +35,19 @@
 #endif
 
 #include "Response.hpp"
+#include "SseParser.hpp"
 #include <curl/curl.h>
+
+class CurlError : public std::runtime_error {
+  public:
+    CurlError(CURLcode code, const std::string &message)
+        : std::runtime_error(message), code_(code) {}
+
+    CURLcode code() const noexcept { return code_; }
+
+  private:
+    CURLcode code_;
+};
 
 namespace CurlDetail {
 /**
@@ -63,8 +79,8 @@ typedef std::unique_ptr<curl_mime, curlmimeraii> curlmimeraii_t;
 
 inline void checkCurl(CURLcode code, const char *op) {
     if (code != CURLE_OK) {
-        throw std::runtime_error(std::string(op) + ": " +
-                                 curl_easy_strerror(code));
+        throw CurlError(code,
+                        std::string(op) + ": " + curl_easy_strerror(code));
     }
 }
 
@@ -73,6 +89,26 @@ inline void validateHeaderPart(const std::string &value, const char *label) {
         throw std::invalid_argument(
             std::string("Invalid control character in ") + label);
     }
+}
+
+inline long toCurlMillis(std::chrono::milliseconds ms, const char *label) {
+    if (ms.count() < 0) {
+        throw std::invalid_argument(std::string(label) + " cannot be negative");
+    }
+    if (ms.count() > std::numeric_limits<long>::max()) {
+        throw std::overflow_error(std::string(label) + " exceeds long range");
+    }
+    return static_cast<long>(ms.count());
+}
+
+inline long toCurlSeconds(std::chrono::seconds sec, const char *label) {
+    if (sec.count() < 0) {
+        throw std::invalid_argument(std::string(label) + " cannot be negative");
+    }
+    if (sec.count() > std::numeric_limits<long>::max()) {
+        throw std::overflow_error(std::string(label) + " exceeds long range");
+    }
+    return static_cast<long>(sec.count());
 }
 
 inline std::string urlEncode(const std::string &value) {
@@ -142,16 +178,14 @@ class CurlHttpRequest {
         }
 
         Builder &withTimeout(long timeout) {
-            this->timeout = timeout;
+            this->timeout = std::chrono::seconds(timeout);
             return *this;
         }
 
-#if __cplusplus >= 201703L
-        Builder &withTimeout(std::chrono::seconds timeout) {
-            this->timeout = timeout.count();
+        Builder &withTimeout(std::chrono::milliseconds timeout) {
+            this->timeout = timeout;
             return *this;
         }
-#endif
 
         Builder &withVerifySsl(bool verify) {
             this->verifySsl = verify;
@@ -186,7 +220,7 @@ class CurlHttpRequest {
 
       private:
         std::map<std::string, std::string> headers;
-        std::optional<long> timeout;
+        std::optional<std::chrono::milliseconds> timeout;
         bool verifySsl = true;
         std::function<void(const std::string &)> logger;
         std::optional<int> maxRetries;
@@ -269,15 +303,8 @@ class CurlHttpRequest {
     CurlHttpRequest &setHeader(const std::string &key,
                                const std::string &value);
     CurlHttpRequest &setTimeout(long timeout); // Timeout in seconds
+    CurlHttpRequest &setTimeout(std::chrono::milliseconds timeout);
     CurlHttpRequest &setFollowRedirects(bool enable, long max = 5);
-
-#if __cplusplus >= 201703L
-    CurlHttpRequest &setTimeout(std::chrono::seconds timeout) {
-        setTimeout(timeout.count());
-
-        return *this;
-    }
-#endif
 
     void setCurlOption(CURLoption option, long value) {
         CurlDetail::checkCurl(curl_easy_setopt(curl.get(), option, value),
@@ -328,12 +355,21 @@ class CurlHttpRequest {
                         curl_easy_reset(self.curl.get());
                     }
                     self.activeHeaders = nullptr;
+                    self.activeTransfer = nullptr;
                     self.mime.reset();
                     self.currentUrl.clear();
                 }
             } guard{*this};
 
+            TransferContext transfer{
+                responseBody, {},
+                {},           false,
+                false,        {},
+                std::nullopt, std::chrono::steady_clock::now(),
+                false,        curl.get(),
+                &responseCode};
             activeHeaders = &reqHeaders;
+            activeTransfer = &transfer;
             currentUrl = url;
 
             applyVerifySsl(verifySsl);
@@ -354,7 +390,7 @@ class CurlHttpRequest {
                                                    writeCallback),
                                   "CURLOPT_WRITEFUNCTION");
             CurlDetail::checkCurl(
-                curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &responseBody),
+                curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &transfer),
                 "CURLOPT_WRITEDATA");
             CurlDetail::checkCurl(curl_easy_setopt(curl.get(),
                                                    CURLOPT_HEADERFUNCTION,
@@ -367,14 +403,43 @@ class CurlHttpRequest {
 
             (args(*this), ...);
 
+            if (transfer.stopToken.stop_requested()) {
+                throw CurlError(CURLE_ABORTED_BY_CALLBACK,
+                                "cURL error: Operation aborted by stop_token");
+            }
+
+            if (transfer.stopToken.stop_possible() ||
+                transfer.idleTimeout.has_value()) {
+                CurlDetail::checkCurl(
+                    curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L),
+                    "CURLOPT_NOPROGRESS");
+                CurlDetail::checkCurl(curl_easy_setopt(curl.get(),
+                                                       CURLOPT_XFERINFOFUNCTION,
+                                                       xferInfoCallback),
+                                      "CURLOPT_XFERINFOFUNCTION");
+                CurlDetail::checkCurl(curl_easy_setopt(curl.get(),
+                                                       CURLOPT_XFERINFODATA,
+                                                       &transfer),
+                                      "CURLOPT_XFERINFODATA");
+            }
+
             CurlDetail::checkCurl(curl_easy_setopt(curl.get(),
                                                    CURLOPT_HTTPHEADER,
                                                    reqHeaders.get()),
                                   "CURLOPT_HTTPHEADER");
 
+            transfer.lastProgressAt = std::chrono::steady_clock::now();
             res = curl_easy_perform(curl.get());
 
-            if (res == CURLE_OK) {
+            if (transfer.callbackException) {
+                std::rethrow_exception(transfer.callbackException);
+            }
+
+            if (transfer.idleTimedOut) {
+                res = CURLE_OPERATION_TIMEDOUT;
+            }
+
+            if (res == CURLE_OK || transfer.stoppedByCallback) {
                 long status = 0;
                 CurlDetail::checkCurl(curl_easy_getinfo(curl.get(),
                                                         CURLINFO_RESPONSE_CODE,
@@ -387,13 +452,19 @@ class CurlHttpRequest {
                 std::stringstream ss;
                 ss << method << " " << url
                    << " - Response Code: " << responseCode;
-                if (res != CURLE_OK) {
+                if (res != CURLE_OK && !transfer.stoppedByCallback) {
                     ss << " - Error: " << curl_easy_strerror(res);
                 }
                 logger(ss.str());
             }
 
-            if (res == CURLE_OK) {
+            if (res == CURLE_OK || transfer.stoppedByCallback) {
+                res = CURLE_OK;
+                break;
+            }
+
+            if (transfer.stopToken.stop_requested() || transfer.idleTimedOut ||
+                (transfer.onData && transfer.receivedAnyBytes)) {
                 break;
             }
 
@@ -409,7 +480,7 @@ class CurlHttpRequest {
         } while (attempts <= maxRetries);
 
         if (res != CURLE_OK) {
-            throw std::runtime_error("cURL error: " +
+            throw CurlError(res, "cURL error: " +
                                      std::string(curl_easy_strerror(res)));
         }
 
@@ -506,8 +577,26 @@ class CurlHttpRequest {
                                 void *userdata);
     static size_t headerCallback(char *buffer, size_t size, size_t nmemb,
                                  void *userdata);
+    static int xferInfoCallback(void *clientp, curl_off_t dltotal,
+                                curl_off_t dlnow, curl_off_t ultotal,
+                                curl_off_t ulnow);
     std::string
     buildQueryString(const std::map<std::string, std::string> &params) const;
+
+    struct TransferContext {
+        std::string &responseBody;
+        std::function<StreamControl(std::string_view)> onData;
+        std::exception_ptr callbackException;
+        bool stoppedByCallback{false};
+        bool receivedAnyBytes{false};
+        std::stop_token stopToken;
+        std::optional<std::chrono::milliseconds> idleTimeout;
+        std::chrono::steady_clock::time_point lastProgressAt{
+            std::chrono::steady_clock::now()};
+        bool idleTimedOut{false};
+        CURL *curl{nullptr};
+        int *responseCode{nullptr};
+    };
 
     // cURL Handle and Data
     CurlDetail::curlraii_t curl;
@@ -516,6 +605,7 @@ class CurlHttpRequest {
     int responseCode{0};
     std::vector<std::pair<std::string, std::string>> defaultHeaders;
     CurlSlist *activeHeaders{nullptr};
+    TransferContext *activeTransfer{nullptr};
     CurlDetail::curlmimeraii_t mime;
     std::string currentUrl;
 
@@ -525,10 +615,10 @@ class CurlHttpRequest {
     bool followRedirects{true};
     long maxRedirects{5};
     bool verifySsl{true};
-    std::optional<long> defaultTimeout;
+    std::optional<std::chrono::milliseconds> defaultTimeout;
 
   private:
-    void applyTimeout(long timeout);
+    void applyTimeout(std::chrono::milliseconds timeout);
     void applyFollowRedirects(bool enable, long max);
     void applyVerifySsl(bool verify);
 };
@@ -676,13 +766,36 @@ struct Timeout {
         request.setTimeout(timeout);
     }
 
-    long timeout;
+    std::chrono::milliseconds timeout;
 
-#if __cplusplus >= 201703L
-    Timeout(std::chrono::seconds timeout) : timeout(timeout.count()) {}
-#endif
+    Timeout(std::chrono::milliseconds timeout) : timeout(timeout) {}
+    Timeout(long seconds) : timeout(std::chrono::seconds(seconds)) {}
+};
 
-    Timeout(long timeout) : timeout(timeout) {}
+struct ConnectTimeout {
+    void operator()(CurlHttpRequest &request) const {
+        request.setCurlOption(
+            CURLOPT_CONNECTTIMEOUT_MS,
+            CurlDetail::toCurlMillis(timeout, "ConnectTimeout"));
+    }
+
+    std::chrono::milliseconds timeout;
+};
+
+struct LowSpeedTimeout {
+    void operator()(CurlHttpRequest &request) const {
+        if (bytesPerSecond < 0) {
+            throw std::invalid_argument(
+                "LowSpeedTimeout bytesPerSecond cannot be negative");
+        }
+        request.setCurlOption(CURLOPT_LOW_SPEED_LIMIT, bytesPerSecond);
+        request.setCurlOption(
+            CURLOPT_LOW_SPEED_TIME,
+            CurlDetail::toCurlSeconds(duration, "LowSpeedTimeout duration"));
+    }
+
+    long bytesPerSecond;
+    std::chrono::seconds duration;
 };
 
 struct KeepAlive {
@@ -766,6 +879,97 @@ struct Files {
     };
 
     std::vector<File> files;
+};
+
+struct OnData {
+    template <class Fn>
+        requires std::invocable<Fn &, std::string_view>
+    explicit OnData(Fn fn)
+        : callback(RequestDetail::makeDataCallback(std::move(fn))) {}
+
+    void operator()(CurlHttpRequest &request) const {
+        if (request.activeTransfer) {
+            request.activeTransfer->onData = callback;
+        }
+    }
+
+    std::function<StreamControl(std::string_view)> callback;
+};
+
+struct StopToken {
+    void operator()(CurlHttpRequest &request) const {
+        if (request.activeTransfer) {
+            request.activeTransfer->stopToken = token;
+        }
+    }
+
+    std::stop_token token;
+};
+
+struct IdleTimeout {
+    void operator()(CurlHttpRequest &request) const {
+        if (timeout.count() < 0) {
+            throw std::invalid_argument("IdleTimeout cannot be negative");
+        }
+        if (request.activeTransfer) {
+            request.activeTransfer->idleTimeout = timeout;
+        }
+    }
+
+    std::chrono::milliseconds timeout;
+};
+
+struct OnSse {
+    template <class Fn>
+        requires std::invocable<Fn &, const SseEvent &>
+    explicit OnSse(
+        Fn fn, std::size_t maxBufferBytes = SseParser::defaultMaxBufferBytes)
+        : parser(std::make_shared<SseParser>(std::move(fn), maxBufferBytes)) {}
+
+    void operator()(CurlHttpRequest &request) const {
+        parser->reset();
+        if (request.activeTransfer) {
+            auto p = parser;
+            auto *req = &request;
+            request.activeTransfer->onData =
+                [p, req](std::string_view chunk) -> StreamControl {
+                if (req->getResponseCode() >= 400) {
+                    req->responseBody.append(chunk);
+                    return StreamControl::Continue;
+                }
+                return p->feed(chunk);
+            };
+        }
+    }
+
+    std::shared_ptr<SseParser> parser;
+};
+
+struct SaveToStream {
+    explicit SaveToStream(std::ostream &out) : stream(&out) {}
+
+    void operator()(CurlHttpRequest &request) const {
+        if (request.activeTransfer) {
+            request.activeTransfer->onData =
+                RequestDetail::makeStreamWriter(*stream);
+        }
+    }
+
+    std::ostream *stream;
+};
+
+struct SaveToFile {
+    explicit SaveToFile(std::filesystem::path filePath)
+        : path(std::move(filePath)) {}
+
+    void operator()(CurlHttpRequest &request) const {
+        if (request.activeTransfer) {
+            request.activeTransfer->onData =
+                RequestDetail::makeFileWriter(path);
+        }
+    }
+
+    std::filesystem::path path;
 };
 
 struct Cert {

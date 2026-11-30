@@ -27,6 +27,8 @@
 #include <cctype>
 #include <concepts>
 #include <cstddef>
+#include <filesystem>
+#include <fstream>
 #include <ios>
 #include <iterator>
 #include <map>
@@ -38,6 +40,7 @@
 #include <vector>
 
 #include "Response.hpp"
+#include "SseParser.hpp"
 
 #ifdef CPPREQUEST_ENABLE_NLOHMANN_JSON
 #include <nlohmann/json.hpp> // For JSON support
@@ -108,7 +111,15 @@ class PocoHttpRequest {
     }
 
     PocoHttpRequest &setTimeout(long seconds) {
-        Poco::Timespan ts(seconds, 0);
+        return setTimeout(std::chrono::seconds(seconds));
+    }
+
+    PocoHttpRequest &setTimeout(std::chrono::milliseconds ms) {
+        if (ms.count() < 0) {
+            throw std::invalid_argument("Timeout cannot be negative");
+        }
+        Poco::Timespan ts(static_cast<Poco::Timespan::TimeDiff>(ms.count()) *
+                          Poco::Timespan::MILLISECONDS);
         if (!inRequest) {
             defaultTimeout = ts;
             hasDefaultTimeout = true;
@@ -117,6 +128,20 @@ class PocoHttpRequest {
 
         if (session) {
             session->setTimeout(timeout);
+        }
+        return *this;
+    }
+
+    PocoHttpRequest &setConnectTimeout(std::chrono::milliseconds ms) {
+        if (ms.count() < 0) {
+            throw std::invalid_argument("ConnectTimeout cannot be negative");
+        }
+        Poco::Timespan ts(static_cast<Poco::Timespan::TimeDiff>(ms.count()) *
+                          Poco::Timespan::MILLISECONDS);
+        if (session) {
+            const Poco::Timespan effective =
+                timeout != Poco::Timespan{0} ? timeout : session->getTimeout();
+            session->setTimeout(ts, effective, effective);
         }
         return *this;
     }
@@ -200,9 +225,18 @@ class PocoHttpRequest {
 
             struct RequestScope {
                 bool &flag;
-                explicit RequestScope(bool &f) : flag(f) { flag = true; }
-                ~RequestScope() { flag = false; }
-            } scope{inRequest};
+                std::function<StreamControl(std::string_view)> &onData;
+                explicit RequestScope(
+                    bool &f, std::function<StreamControl(std::string_view)> &cb)
+                    : flag(f), onData(cb) {
+                    flag = true;
+                    onData = nullptr;
+                }
+                ~RequestScope() {
+                    flag = false;
+                    onData = nullptr;
+                }
+            } scope{inRequest, activeOnData};
 
             setFilesAndForm(files, form);
 
@@ -218,7 +252,30 @@ class PocoHttpRequest {
 
                 responseCode = response.getStatus();
 
-                Poco::StreamCopier::copyToString(is, responseBody);
+                const bool willRedirect =
+                    followRedirects && responseCode >= 300 &&
+                    responseCode < 400 && response.has("Location") &&
+                    currentMethod == "GET" && redirectsRemaining > 0;
+
+                if (activeOnData && !willRedirect) {
+                    std::array<char, 8192> buf{};
+                    while (is.read(buf.data(), buf.size()) || is.gcount() > 0) {
+                        const auto n = static_cast<size_t>(is.gcount());
+                        if (n > 0 &&
+                            activeOnData(std::string_view(buf.data(), n)) ==
+                                StreamControl::Stop) {
+                            break;
+                        }
+                        if (!is) {
+                            break;
+                        }
+                    }
+                } else {
+                    Poco::StreamCopier::copyToString(is, responseBody);
+                    if (willRedirect) {
+                        responseBody.clear();
+                    }
+                }
             } catch (const Poco::Exception &ex) {
                 throw std::runtime_error("Poco HTTP error: " +
                                          ex.displayText());
@@ -350,6 +407,7 @@ class PocoHttpRequest {
     bool hasDefaultTimeout = false;
     bool inRequest = false;
     bool filesHandledForm = false;
+    std::function<StreamControl(std::string_view)> activeOnData;
 
     int responseCode = 0;
     bool followRedirects = true;
@@ -464,14 +522,15 @@ template <class ContiguousContainer = std::vector<uint8_t>> struct RawData {
           contentType(std::move(contentType)) {}
 
     template <class T, std::size_t Extent>
-        requires(!std::convertible_to<std::span<T, Extent>, ContiguousContainer>)
+        requires(!std::convertible_to<std::span<T, Extent>,
+                                      ContiguousContainer>)
     RawData(std::span<T, Extent> span, std::string contentType = "")
         : body(std::begin(span), std::end(span)),
           contentType(std::move(contentType)) {}
 
     template <class T, std::size_t N>
-        requires(
-            !std::convertible_to<const std::array<T, N> &, ContiguousContainer>)
+        requires(!std::convertible_to<const std::array<T, N> &,
+                                      ContiguousContainer>)
     RawData(const std::array<T, N> &arr, std::string contentType = "")
         : body(std::begin(arr), std::end(arr)),
           contentType(std::move(contentType)) {}
@@ -606,13 +665,21 @@ struct Timeout {
     void operator()(PocoHttpRequest & /*unused*/,
                     std::ostream & /*unused*/) const {}
 
-    long timeout;
+    std::chrono::milliseconds timeout;
 
-#if __cplusplus >= 201703L
-    Timeout(std::chrono::seconds timeout) : timeout(timeout.count()) {}
-#endif
+    Timeout(std::chrono::milliseconds timeout) : timeout(timeout) {}
+    Timeout(long seconds) : timeout(std::chrono::seconds(seconds)) {}
+};
 
-    Timeout(long timeout) : timeout(timeout) {}
+struct ConnectTimeout {
+    void operator()(PocoHttpRequest &request) const {
+        request.setConnectTimeout(timeout);
+    }
+
+    void operator()(PocoHttpRequest & /*unused*/,
+                    std::ostream & /*unused*/) const {}
+
+    std::chrono::milliseconds timeout;
 };
 
 struct KeepAlive {
@@ -655,6 +722,76 @@ struct KeepAlive {
                             0}; // Default time before sending keep-alive probes
     Poco::Timespan keepInterval{
         60L, 0}; // Default interval between keep-alive probes
+};
+
+struct OnData {
+    template <class Fn>
+        requires std::invocable<Fn &, std::string_view>
+    explicit OnData(Fn fn)
+        : callback(RequestDetail::makeDataCallback(std::move(fn))) {}
+
+    void operator()(PocoHttpRequest &request) const {
+        request.activeOnData = callback;
+    }
+
+    void operator()(PocoHttpRequest & /*unused*/,
+                    std::ostream & /*unused*/) const {}
+
+    std::function<StreamControl(std::string_view)> callback;
+};
+
+struct OnSse {
+    template <class Fn>
+        requires std::invocable<Fn &, const SseEvent &>
+    explicit OnSse(
+        Fn fn, std::size_t maxBufferBytes = SseParser::defaultMaxBufferBytes)
+        : parser(std::make_shared<SseParser>(std::move(fn), maxBufferBytes)) {}
+
+    void operator()(PocoHttpRequest &request) const {
+        parser->reset();
+        auto p = parser;
+        auto *req = &request;
+        request.activeOnData = [p,
+                                req](std::string_view chunk) -> StreamControl {
+            if (req->getResponseCode() >= 400) {
+                req->responseBody.append(chunk);
+                return StreamControl::Continue;
+            }
+            return p->feed(chunk);
+        };
+    }
+
+    void operator()(PocoHttpRequest & /*unused*/,
+                    std::ostream & /*unused*/) const {}
+
+    std::shared_ptr<SseParser> parser;
+};
+
+struct SaveToStream {
+    explicit SaveToStream(std::ostream &out) : stream(&out) {}
+
+    void operator()(PocoHttpRequest &request) const {
+        request.activeOnData = RequestDetail::makeStreamWriter(*stream);
+    }
+
+    void operator()(PocoHttpRequest & /*unused*/,
+                    std::ostream & /*unused*/) const {}
+
+    std::ostream *stream;
+};
+
+struct SaveToFile {
+    explicit SaveToFile(std::filesystem::path filePath)
+        : path(std::move(filePath)) {}
+
+    void operator()(PocoHttpRequest &request) const {
+        request.activeOnData = RequestDetail::makeFileWriter(path);
+    }
+
+    void operator()(PocoHttpRequest & /*unused*/,
+                    std::ostream & /*unused*/) const {}
+
+    std::filesystem::path path;
 };
 
 } // namespace PocoRequestArgs

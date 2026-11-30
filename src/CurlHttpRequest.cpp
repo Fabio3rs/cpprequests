@@ -32,11 +32,11 @@ CurlHttpRequest::CurlHttpRequest(CurlHttpRequest &&other) noexcept
       responseHeaders(std::move(other.responseHeaders)),
       responseCode(other.responseCode),
       defaultHeaders(std::move(other.defaultHeaders)), activeHeaders(nullptr),
-      mime(std::move(other.mime)), currentUrl(std::move(other.currentUrl)),
-      logger(std::move(other.logger)), maxRetries(other.maxRetries),
-      retryDelay(other.retryDelay), followRedirects(other.followRedirects),
-      maxRedirects(other.maxRedirects), verifySsl(other.verifySsl),
-      defaultTimeout(other.defaultTimeout) {
+      activeTransfer(nullptr), mime(std::move(other.mime)),
+      currentUrl(std::move(other.currentUrl)), logger(std::move(other.logger)),
+      maxRetries(other.maxRetries), retryDelay(other.retryDelay),
+      followRedirects(other.followRedirects), maxRedirects(other.maxRedirects),
+      verifySsl(other.verifySsl), defaultTimeout(other.defaultTimeout) {
     other.responseCode = 0;
 }
 
@@ -48,6 +48,7 @@ CurlHttpRequest &CurlHttpRequest::operator=(CurlHttpRequest &&other) noexcept {
         responseCode = other.responseCode;
         defaultHeaders = std::move(other.defaultHeaders);
         activeHeaders = nullptr;
+        activeTransfer = nullptr;
         mime = std::move(other.mime);
         currentUrl = std::move(other.currentUrl);
         logger = std::move(other.logger);
@@ -79,13 +80,20 @@ CurlHttpRequest &CurlHttpRequest::setHeader(const std::string &key,
     return *this;
 }
 
-void CurlHttpRequest::applyTimeout(long timeout) {
+void CurlHttpRequest::applyTimeout(std::chrono::milliseconds timeout) {
     CurlDetail::checkCurl(
-        curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, timeout),
-        "CURLOPT_TIMEOUT");
+        curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT_MS,
+                         CurlDetail::toCurlMillis(timeout, "Timeout")),
+        "CURLOPT_TIMEOUT_MS");
 }
 
 CurlHttpRequest &CurlHttpRequest::setTimeout(long timeout) {
+    return setTimeout(std::chrono::seconds(timeout));
+}
+
+CurlHttpRequest &
+CurlHttpRequest::setTimeout(std::chrono::milliseconds timeout) {
+    (void)CurlDetail::toCurlMillis(timeout, "Timeout");
     if (!activeHeaders) {
         defaultTimeout = timeout;
     }
@@ -129,12 +137,34 @@ CurlHttpRequest &CurlHttpRequest::setVerifySsl(bool verify) {
 
 size_t CurlHttpRequest::writeCallback(char *buffer, size_t size, size_t nmemb,
                                       void *userdata) {
+    auto *ctx = static_cast<CurlHttpRequest::TransferContext *>(userdata);
+    const size_t total = size * nmemb;
+    if (total == 0) {
+        return 0;
+    }
     try {
-        std::string *response = static_cast<std::string *>(userdata);
-        const size_t total = size * nmemb;
-        response->append(buffer, total);
+        if (!ctx->receivedAnyBytes && ctx->curl && ctx->responseCode &&
+            *ctx->responseCode == 0) {
+            long status = 0;
+            if (curl_easy_getinfo(ctx->curl, CURLINFO_RESPONSE_CODE, &status) ==
+                CURLE_OK) {
+                *ctx->responseCode = static_cast<int>(status);
+            }
+        }
+        ctx->receivedAnyBytes = true;
+        ctx->lastProgressAt = std::chrono::steady_clock::now();
+        if (ctx->onData) {
+            if (ctx->onData(std::string_view(buffer, total)) ==
+                StreamControl::Stop) {
+                ctx->stoppedByCallback = true;
+                return 0;
+            }
+            return total;
+        }
+        ctx->responseBody.append(buffer, total);
         return total;
     } catch (...) {
+        ctx->callbackException = std::current_exception();
         return 0;
     }
 }
@@ -169,6 +199,28 @@ size_t CurlHttpRequest::headerCallback(char *buffer, size_t size, size_t nmemb,
     } catch (...) {
         return 0;
     }
+}
+
+int CurlHttpRequest::xferInfoCallback(void *clientp, curl_off_t /*dltotal*/,
+                                      curl_off_t /*dlnow*/,
+                                      curl_off_t /*ultotal*/,
+                                      curl_off_t /*ulnow*/) {
+    auto *ctx = static_cast<CurlHttpRequest::TransferContext *>(clientp);
+    if (!ctx) {
+        return 0;
+    }
+    if (ctx->stopToken.stop_requested()) {
+        return 1;
+    }
+    if (ctx->idleTimeout.has_value()) {
+        const auto elapsed =
+            std::chrono::steady_clock::now() - ctx->lastProgressAt;
+        if (elapsed >= *ctx->idleTimeout) {
+            ctx->idleTimedOut = true;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 std::string CurlHttpRequest::buildQueryString(
