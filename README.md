@@ -35,14 +35,16 @@ I am adding new features and improvements as I find time, but I would appreciate
    - Google Test (for tests)
 
 2. **Include in your project**:
-   - Add the header files (`PocoHttpRequest.hpp`, `CurlHttpRequest.hpp`) to your include path
-   - Link with required libraries (PocoJSON, PocoNetSSL, PocoNet, PocoFoundation, curl)
+   - Add the `include` directory to your include path and include `CppRequests.hpp` (uses cURL by default; define `PREFER_POCO` to use the Poco backend)
+   - Link with required libraries (`curl`, or `PocoJSON`, `PocoNetSSL`, `PocoNet`, `PocoFoundation` when using Poco)
 
 ## Usage Examples
 
 ### GET Request
 ```cpp
-PocoHttpRequest request;  // or CurlHttpRequest
+#include "CppRequests.hpp"
+
+HttpRequest request;
 request.get("http://127.0.0.1:5000/get");
 auto response = request.getResponseJson();
 ```
@@ -50,26 +52,26 @@ auto response = request.getResponseJson();
 ### POST with JSON
 ```cpp
 nlohmann::json data = {{"key", "value"}};
-request.post("http://127.0.0.1:5000/post", PocoRequestArgs::Json(data));
+request.post("http://127.0.0.1:5000/post", RequestArgs::Json(data));
 ```
 
 ### PUT with Raw Data
 ```cpp
 request.put("http://127.0.0.1:5000/put",
-            PocoRequestArgs::RawData{"raw content", "text/plain"});
+            RequestArgs::RawData{"raw content", "text/plain"});
 ```
 
 ### File Upload
 ```cpp
-PocoRequestArgs::Files::File file = {"filename.txt", "/path/to/file.txt"};
-request.post("http://127.0.0.1:5000/upload", PocoRequestArgs::Files{{file}});
+RequestArgs::Files::File file = {"filename.txt", "/path/to/file.txt"};
+request.post("http://127.0.0.1:5000/upload", RequestArgs::Files{{file}});
 ```
 
 ### Custom Headers
 ```cpp
 request.get(
     "http://127.0.0.1:5000/get",
-    PocoRequestArgs::Headers{{{"X-Custom-Header", "header-value"}}}
+    RequestArgs::Headers{{{"X-Custom-Header", "header-value"}}}
 );
 ```
 

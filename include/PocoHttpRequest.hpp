@@ -23,13 +23,19 @@
 #include <Poco/StreamCopier.h>
 #include <Poco/URI.h>
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <concepts>
+#include <cstddef>
 #include <ios>
+#include <iterator>
 #include <map>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "Response.hpp"
 
@@ -445,13 +451,40 @@ template <class ContiguousContainer = std::vector<uint8_t>> struct RawData {
     RawData(ContiguousContainer &&body, std::string contentType = "")
         : body(std::move(body)), contentType(std::move(contentType)) {}
 
+    template <class T, std::size_t N>
+        requires(!std::convertible_to<const T (&)[N], ContiguousContainer>)
+    RawData(const T (&arr)[N], std::string contentType = "")
+        // Exclude the trailing null terminator '\0' from C string literals so
+        // it is not sent as part of the HTTP request body.
+        : body(std::begin(arr),
+               std::end(arr) - (std::is_same_v<std::remove_cv_t<T>, char> &&
+                                        N > 0 && arr[N - 1] == '\0'
+                                    ? 1
+                                    : 0)),
+          contentType(std::move(contentType)) {}
+
+    template <class T, std::size_t Extent>
+        requires(!std::convertible_to<std::span<T, Extent>, ContiguousContainer>)
+    RawData(std::span<T, Extent> span, std::string contentType = "")
+        : body(std::begin(span), std::end(span)),
+          contentType(std::move(contentType)) {}
+
+    template <class T, std::size_t N>
+        requires(
+            !std::convertible_to<const std::array<T, N> &, ContiguousContainer>)
+    RawData(const std::array<T, N> &arr, std::string contentType = "")
+        : body(std::begin(arr), std::end(arr)),
+          contentType(std::move(contentType)) {}
+
     RawData(const RawData &) = default;
     RawData(RawData &&) = default;
     RawData &operator=(const RawData &) = default;
     RawData &operator=(RawData &&) = default;
 
     void operator()(PocoHttpRequest &request) const {
-        request.setHeader("Content-Length", std::to_string(body.size()));
+        const auto byteSize =
+            body.size() * sizeof(typename ContiguousContainer::value_type);
+        request.setHeader("Content-Length", std::to_string(byteSize));
 
         if (!contentType.empty()) {
             request.setHeader("Content-Type", contentType);
@@ -459,12 +492,21 @@ template <class ContiguousContainer = std::vector<uint8_t>> struct RawData {
     }
 
     void operator()(PocoHttpRequest & /*ununsed*/, std::ostream &os) const {
-        os.write(body.data(), static_cast<std::streamsize>(body.size()));
+        const auto byteSize =
+            body.size() * sizeof(typename ContiguousContainer::value_type);
+        os.write(reinterpret_cast<const char *>(body.data()),
+                 static_cast<std::streamsize>(byteSize));
     }
 
     ContiguousContainer body;
     std::string contentType;
 };
+
+template <std::size_t N>
+RawData(const char (&)[N], std::string = "") -> RawData<std::string>;
+
+template <class T, std::size_t N>
+RawData(const T (&)[N], std::string = "") -> RawData<std::vector<T>>;
 
 struct Form {
     void operator()(PocoHttpRequest &request) const {
