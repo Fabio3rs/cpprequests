@@ -428,7 +428,6 @@ class CurlHttpRequest {
                                      {},
                                      {},
                                      {},
-                                     {},
                                      false,
                                      false,
                                      false,
@@ -600,15 +599,15 @@ class CurlHttpRequest {
                     transfer.onHeaders(responseCode, responseHeaders);
                 }
                 if (res == CURLE_OK && !transfer.stoppedByCallback &&
-                    transfer.onData && !transfer.receivedAnyBytes) {
-                    if (transfer.onData(std::string_view{}) ==
+                    transfer.responseSink && !transfer.receivedAnyBytes) {
+                    if (transfer.responseSink.onData(std::string_view{}) ==
                         StreamControl::Stop) {
                         transfer.stoppedByCallback = true;
                     }
                 }
                 if (res == CURLE_OK && !transfer.stoppedByCallback &&
-                    transfer.onStreamComplete) {
-                    transfer.onStreamComplete();
+                    transfer.responseSink.onComplete) {
+                    transfer.responseSink.onComplete();
                 }
                 stoppedByCallback = transfer.stoppedByCallback;
                 res = CURLE_OK;
@@ -737,10 +736,9 @@ class CurlHttpRequest {
         std::string &responseBody;
         std::map<std::string, std::string> &responseHeaders;
         std::vector<std::pair<std::string, std::string>> &rawResponseHeaders;
-        std::function<StreamControl(std::string_view)> onData;
+        RequestDetail::ResponseSink responseSink;
         std::function<void(int, const std::map<std::string, std::string> &)>
             onHeaders;
-        std::function<void()> onStreamComplete;
         std::exception_ptr callbackException;
         bool onHeadersFired{false};
         bool stoppedByCallback{false};
@@ -772,6 +770,16 @@ class CurlHttpRequest {
             throw std::logic_error("Multiple HTTP body modifiers");
         }
         bodyKind = kind;
+    }
+
+    void claimResponseSink(RequestDetail::ResponseSink sink) {
+        if (!activeTransfer) {
+            return;
+        }
+        if (activeTransfer->responseSink) {
+            throw std::logic_error("Multiple HTTP response sink modifiers");
+        }
+        activeTransfer->responseSink = std::move(sink);
     }
 
     int responseCode{0};
@@ -1170,9 +1178,7 @@ struct OnData {
         : callback(RequestDetail::makeDataCallback(std::move(fn))) {}
 
     void operator()(CurlHttpRequest &request) const {
-        if (request.activeTransfer) {
-            request.activeTransfer->onData = callback;
-        }
+        request.claimResponseSink(RequestDetail::ResponseSink{callback, {}});
     }
 
     std::function<StreamControl(std::string_view)> callback;
@@ -1221,11 +1227,10 @@ struct OnSse {
     }
 
     void operator()(CurlHttpRequest &request) const {
-        if (request.activeTransfer) {
-            auto p = std::make_shared<SseParser>(callback, maxBytes);
-            auto *req = &request;
-            request.activeTransfer->onData =
-                [p, req](std::string_view chunk) -> StreamControl {
+        auto p = std::make_shared<SseParser>(callback, maxBytes);
+        auto *req = &request;
+        request.claimResponseSink(RequestDetail::ResponseSink{
+            [p, req](std::string_view chunk) -> StreamControl {
                 const int status = req->getResponseCode();
                 const auto contentType = req->getResponseHeader("Content-Type");
                 const bool isSse =
@@ -1242,8 +1247,8 @@ struct OnSse {
                     return StreamControl::Continue;
                 }
                 return p->feed(chunk);
-            };
-        }
+            },
+            {}});
     }
 
     SseParser::EventCallback callback;
@@ -1254,10 +1259,8 @@ struct SaveToStream {
     explicit SaveToStream(std::ostream &out) : stream(&out) {}
 
     void operator()(CurlHttpRequest &request) const {
-        if (request.activeTransfer) {
-            request.activeTransfer->onData =
-                RequestDetail::makeStreamWriter(*stream);
-        }
+        request.claimResponseSink(RequestDetail::ResponseSink{
+            RequestDetail::makeStreamWriter(*stream), {}});
     }
 
     std::ostream *stream;
@@ -1268,12 +1271,7 @@ struct SaveToFile {
         : path(std::move(filePath)) {}
 
     void operator()(CurlHttpRequest &request) const {
-        if (request.activeTransfer) {
-            auto writer = RequestDetail::makeFileWriter(path);
-            request.activeTransfer->onData = std::move(writer.onData);
-            request.activeTransfer->onStreamComplete =
-                std::move(writer.onFinalize);
-        }
+        request.claimResponseSink(RequestDetail::makeFileWriter(path));
     }
 
     std::filesystem::path path;

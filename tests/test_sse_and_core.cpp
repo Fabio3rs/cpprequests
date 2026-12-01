@@ -1,10 +1,16 @@
 #include "CppRequests.hpp"
 #include "CurlHttpRequest.hpp"
+#ifdef CPPREQUESTS_HAS_POCO
+#include "PocoHttpRequest.hpp"
+#endif
 #include "SseParser.hpp"
 #include <array>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -70,4 +76,75 @@ TEST(CoreUnit, RawDataByteConstraintsMemoryAndRedirectPolicy) {
     const auto redir = CurlDetail::resolveAndInspectRedirect(
         "https://api.example.com/v1/chat?token=1", "models?page=2");
     EXPECT_EQ(redir.nextUrl, "https://api.example.com/v1/models?page=2");
+}
+
+TEST(CoreUnit, CurlHeaderFormAndCaseInsensitiveResponseHeaders) {
+    CurlHttpRequest req;
+    EXPECT_THROW(req.setHeader("X-Bad\r\n", "val"), std::invalid_argument);
+    EXPECT_THROW(req.setHeader("X-Bad", "val\ninjected"),
+                 std::invalid_argument);
+
+    auto form = CurlRequestArgs::Form::fromFields({
+        {"grant_type", "authorization_code"},
+        {"q", "A & B"},
+        {"city", "São Paulo"},
+    });
+    EXPECT_NE(form.body.find("q=A%20%26%20B"), std::string::npos);
+    EXPECT_NE(form.body.find("city=S%C3%A3o%20Paulo"), std::string::npos);
+    EXPECT_NE(form.body.find("grant_type=authorization_code"),
+              std::string::npos);
+
+    HttpResponse resp;
+    resp.status = 200;
+    resp.headers["Content-Type"] = "application/json";
+    EXPECT_EQ(resp.header("content-type"), "application/json");
+    EXPECT_EQ(resp.header("CONTENT-TYPE"), "application/json");
+    EXPECT_FALSE(resp.header("X-Missing").has_value());
+}
+
+TEST(CoreUnit, ResponseSinkConflictDetection) {
+    const auto outPath = std::filesystem::temp_directory_path() /
+                         "cpprequests_sink_conflict_test.txt";
+    {
+        std::ofstream ofs(outPath, std::ios::binary | std::ios::trunc);
+        ofs << "original";
+    }
+
+    {
+        using namespace CurlRequestArgs;
+        CurlHttpRequest req;
+        EXPECT_THROW(req.request("GET", "http://127.0.0.1:5000/get",
+                                 SaveToFile{outPath},
+                                 OnData{[](std::string_view) {}}),
+                     std::logic_error);
+        std::ostringstream oss;
+        EXPECT_THROW(req.request("GET", "http://127.0.0.1:5000/sse",
+                                 OnSse{[](const SseEvent &) {}},
+                                 SaveToStream{oss}),
+                     std::logic_error);
+    }
+
+#ifdef CPPREQUESTS_HAS_POCO
+    {
+        using namespace PocoRequestArgs;
+        PocoHttpRequest req;
+        EXPECT_THROW(req.request("GET", "http://127.0.0.1:5000/get",
+                                 SaveToFile{outPath},
+                                 OnData{[](std::string_view) {}}),
+                     std::logic_error);
+        std::ostringstream oss;
+        EXPECT_THROW(req.request("GET", "http://127.0.0.1:5000/sse",
+                                 OnSse{[](const SseEvent &) {}},
+                                 SaveToStream{oss}),
+                     std::logic_error);
+    }
+#endif
+
+    {
+        std::ifstream ifs(outPath, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(ifs)),
+                            std::istreambuf_iterator<char>());
+        EXPECT_EQ(content, "original");
+    }
+    std::filesystem::remove(outPath);
 }

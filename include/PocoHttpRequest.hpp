@@ -238,9 +238,8 @@ class PocoHttpRequest {
                 PocoHttpRequest &self;
                 explicit RequestScope(PocoHttpRequest &s) : self(s) {
                     self.inRequest = true;
-                    self.activeOnData = nullptr;
+                    self.activeResponseSink = {};
                     self.activeOnHeaders = nullptr;
-                    self.activeOnStreamComplete = nullptr;
                     self.activeMaxResponseSize = 0;
                     self.activeMultipart.reset();
                     self.bodyKind = RequestBody::BodyKind::None;
@@ -254,9 +253,8 @@ class PocoHttpRequest {
                 }
                 ~RequestScope() {
                     self.inRequest = false;
-                    self.activeOnData = nullptr;
+                    self.activeResponseSink = {};
                     self.activeOnHeaders = nullptr;
-                    self.activeOnStreamComplete = nullptr;
                     self.activeMaxResponseSize = 0;
                     self.activeMultipart.reset();
                     self.bodyKind = RequestBody::BodyKind::None;
@@ -369,7 +367,7 @@ class PocoHttpRequest {
                     activeOnHeaders(responseCode, hdrMap);
                 }
 
-                if (activeOnData && !willRedirect) {
+                if (activeResponseSink && !willRedirect) {
                     bool receivedAny = false;
                     std::array<char, 8192> buf{};
                     auto *sb = is.rdbuf();
@@ -398,7 +396,7 @@ class PocoHttpRequest {
                         }
                         if (n > 0) {
                             receivedAny = true;
-                            if (activeOnData(std::string_view(
+                            if (activeResponseSink.onData(std::string_view(
                                     buf.data(), static_cast<std::size_t>(n))) ==
                                 StreamControl::Stop) {
                                 stoppedByCallback = true;
@@ -409,15 +407,15 @@ class PocoHttpRequest {
                         }
                     }
                     if (!stoppedByCallback && !receivedAny) {
-                        if (activeOnData(std::string_view{}) ==
+                        if (activeResponseSink.onData(std::string_view{}) ==
                             StreamControl::Stop) {
                             stoppedByCallback = true;
                             session.reset();
                             sessionScheme.clear();
                         }
                     }
-                    if (!stoppedByCallback && activeOnStreamComplete) {
-                        activeOnStreamComplete();
+                    if (!stoppedByCallback && activeResponseSink.onComplete) {
+                        activeResponseSink.onComplete();
                     }
                 } else if (willRedirect) {
                     std::array<char, 8192> discardBuf{};
@@ -614,6 +612,13 @@ class PocoHttpRequest {
         bodyKind = kind;
     }
 
+    void claimResponseSink(RequestDetail::ResponseSink sink) {
+        if (activeResponseSink) {
+            throw std::logic_error("Multiple HTTP response sink modifiers");
+        }
+        activeResponseSink = std::move(sink);
+    }
+
     bool hasDefaultTimeout = false;
     bool inRequest = false;
     bool stoppedByCallback = false;
@@ -623,10 +628,9 @@ class PocoHttpRequest {
     RequestBody::BodyKind bodyKind{RequestBody::BodyKind::None};
     std::vector<std::string> userFramingHeaders;
     std::unique_ptr<Poco::Net::HTMLForm> activeMultipart;
-    std::function<StreamControl(std::string_view)> activeOnData;
+    RequestDetail::ResponseSink activeResponseSink;
     std::function<void(int, const std::map<std::string, std::string> &)>
         activeOnHeaders;
-    std::function<void()> activeOnStreamComplete;
     std::size_t activeMaxResponseSize = 0;
 
     int responseCode = 0;
@@ -1065,7 +1069,7 @@ struct OnData {
         : callback(RequestDetail::makeDataCallback(std::move(fn))) {}
 
     void operator()(PocoHttpRequest &request) const {
-        request.activeOnData = callback;
+        request.claimResponseSink(RequestDetail::ResponseSink{callback, {}});
     }
 
     void operator()(PocoHttpRequest & /*unused*/,
@@ -1096,20 +1100,21 @@ struct OnSse {
     void operator()(PocoHttpRequest &request) const {
         auto p = std::make_shared<SseParser>(callback, maxBytes);
         auto *req = &request;
-        request.activeOnData = [p,
-                                req](std::string_view chunk) -> StreamControl {
-            const int status = req->getResponseCode();
-            const bool isSse = status >= 200 && status < 300 &&
-                               (!req->response.has("Content-Type") ||
-                                RequestDetail::isEventStreamContentType(
-                                    req->response.get("Content-Type")));
-            if (!isSse) {
-                RequestDetail::appendResponseChunk(req->responseBody, chunk,
-                                                   req->activeMaxResponseSize);
-                return StreamControl::Continue;
-            }
-            return p->feed(chunk);
-        };
+        request.claimResponseSink(RequestDetail::ResponseSink{
+            [p, req](std::string_view chunk) -> StreamControl {
+                const int status = req->getResponseCode();
+                const bool isSse = status >= 200 && status < 300 &&
+                                   (!req->response.has("Content-Type") ||
+                                    RequestDetail::isEventStreamContentType(
+                                        req->response.get("Content-Type")));
+                if (!isSse) {
+                    RequestDetail::appendResponseChunk(
+                        req->responseBody, chunk, req->activeMaxResponseSize);
+                    return StreamControl::Continue;
+                }
+                return p->feed(chunk);
+            },
+            {}});
     }
 
     void operator()(PocoHttpRequest & /*unused*/,
@@ -1123,7 +1128,8 @@ struct SaveToStream {
     explicit SaveToStream(std::ostream &out) : stream(&out) {}
 
     void operator()(PocoHttpRequest &request) const {
-        request.activeOnData = RequestDetail::makeStreamWriter(*stream);
+        request.claimResponseSink(RequestDetail::ResponseSink{
+            RequestDetail::makeStreamWriter(*stream), {}});
     }
 
     void operator()(PocoHttpRequest & /*unused*/,
@@ -1137,9 +1143,7 @@ struct SaveToFile {
         : path(std::move(filePath)) {}
 
     void operator()(PocoHttpRequest &request) const {
-        auto writer = RequestDetail::makeFileWriter(path);
-        request.activeOnData = std::move(writer.onData);
-        request.activeOnStreamComplete = std::move(writer.onFinalize);
+        request.claimResponseSink(RequestDetail::makeFileWriter(path));
     }
 
     void operator()(PocoHttpRequest & /*unused*/,

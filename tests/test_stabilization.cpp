@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <mutex>
 #if !defined(_WIN32)
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -37,34 +38,6 @@ TEST(StabilizationUnit, CurlBuilderAndMove) {
     EXPECT_EQ(moved.getResponseCode(), 200);
     const auto json = moved.getResponseJson();
     EXPECT_EQ(json["headers"]["X-Default"].get<std::string>(), "1");
-}
-
-TEST(StabilizationUnit, CurlHeaderRejectsControlChars) {
-    CurlHttpRequest req;
-    EXPECT_THROW(req.setHeader("X-Bad\r\n", "val"), std::invalid_argument);
-    EXPECT_THROW(req.setHeader("X-Bad", "val\ninjected"),
-                 std::invalid_argument);
-}
-
-TEST(StabilizationUnit, FormFromFieldsEncodesReservedChars) {
-    auto form = CurlRequestArgs::Form::fromFields({
-        {"grant_type", "authorization_code"},
-        {"q", "A & B"},
-        {"city", "São Paulo"},
-    });
-    EXPECT_NE(form.body.find("q=A%20%26%20B"), std::string::npos);
-    EXPECT_NE(form.body.find("city=S%C3%A3o%20Paulo"), std::string::npos);
-    EXPECT_NE(form.body.find("grant_type=authorization_code"),
-              std::string::npos);
-}
-
-TEST(StabilizationUnit, CaseInsensitiveResponseHeaders) {
-    HttpResponse resp;
-    resp.status = 200;
-    resp.headers["Content-Type"] = "application/json";
-    EXPECT_EQ(resp.header("content-type"), "application/json");
-    EXPECT_EQ(resp.header("CONTENT-TYPE"), "application/json");
-    EXPECT_FALSE(resp.header("X-Missing").has_value());
 }
 
 TEST(StabilizationHttp, CurlRequestIsolationPostJsonThenGet) {
@@ -1081,11 +1054,21 @@ class LoopbackSocketServer {
                 timeval rcvTimeout{2, 0};
                 (void)::setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO,
                                    &rcvTimeout, sizeof(rcvTimeout));
+                std::string rawReq;
                 std::array<char, 4096> buf{};
-                const ssize_t n = ::recv(client.fd, buf.data(), buf.size(), 0);
-                if (n > 0) {
-                    const std::string resp =
-                        h(std::string_view(buf.data(), static_cast<size_t>(n)));
+                while (rawReq.find("\r\n\r\n") == std::string::npos) {
+                    const ssize_t n =
+                        ::recv(client.fd, buf.data(), buf.size(), 0);
+                    if (n <= 0) {
+                        break;
+                    }
+                    rawReq.append(buf.data(), static_cast<size_t>(n));
+                    if (rawReq.size() > 65536) {
+                        break;
+                    }
+                }
+                if (!rawReq.empty()) {
+                    const std::string resp = h(rawReq);
                     if (!resp.empty()) {
                         (void)::send(client.fd, resp.data(), resp.size(), 0);
                     }
@@ -1364,11 +1347,15 @@ TEST(StabilizationHttp, CurlProxyWithCurlMultithreadAndTlsIsolation) {
 
     // 1. Ephemeral loopback HTTP proxy server (responds directly with request
     // target)
+    std::mutex proxyMu;
     std::string capturedFirstLine;
     {
         LoopbackSocketServer proxySrv([&](std::string_view reqStr) {
             const auto eol = reqStr.find("\r\n");
-            capturedFirstLine = std::string(reqStr.substr(0, eol));
+            {
+                std::lock_guard lock(proxyMu);
+                capturedFirstLine = std::string(reqStr.substr(0, eol));
+            }
             const std::string body = "{\"proxied\":true}";
             return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                    "Content-Length: " +
@@ -1384,8 +1371,11 @@ TEST(StabilizationHttp, CurlProxyWithCurlMultithreadAndTlsIsolation) {
             }});
         EXPECT_EQ(resp.status, 200);
         EXPECT_TRUE(resp.json()["proxied"].get<bool>());
-        EXPECT_NE(capturedFirstLine.find("http://example.invalid/test"),
-                  std::string::npos);
+        {
+            std::lock_guard lock(proxyMu);
+            EXPECT_NE(capturedFirstLine.find("http://example.invalid/test"),
+                      std::string::npos);
+        }
 
         // Next request on same client must NOT retain Proxy or WithCurl
         const auto directResp = req.request("GET", "http://127.0.0.1:5000/get");

@@ -77,12 +77,16 @@ makeStreamWriter(std::ostream &out) {
     };
 }
 
-struct FileWriterCallbacks {
+struct ResponseSink {
     std::function<StreamControl(std::string_view)> onData;
-    std::function<void()> onFinalize;
+    std::function<void()> onComplete;
+
+    explicit operator bool() const noexcept {
+        return static_cast<bool>(onData);
+    }
 };
 
-inline FileWriterCallbacks makeFileWriter(const std::filesystem::path &path) {
+inline ResponseSink makeFileWriter(const std::filesystem::path &path) {
     struct State {
         std::filesystem::path filePath;
         std::ofstream file;
@@ -111,8 +115,8 @@ inline FileWriterCallbacks makeFileWriter(const std::filesystem::path &path) {
         }
     };
     auto state = std::make_shared<State>(State{path, {}, false});
-    FileWriterCallbacks cb;
-    cb.onData = [state](std::string_view chunk) -> StreamControl {
+    ResponseSink sink;
+    sink.onData = [state](std::string_view chunk) -> StreamControl {
         state->ensureOpen();
         if (!chunk.empty()) {
             state->file.write(chunk.data(),
@@ -125,8 +129,8 @@ inline FileWriterCallbacks makeFileWriter(const std::filesystem::path &path) {
         }
         return StreamControl::Continue;
     };
-    cb.onFinalize = [state]() { state->finalize(); };
-    return cb;
+    sink.onComplete = [state]() { state->finalize(); };
+    return sink;
 }
 
 inline bool isEventStreamContentType(std::string_view contentType) {

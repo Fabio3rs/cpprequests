@@ -304,8 +304,8 @@ size_t CurlHttpRequest::writeCallback(char *buffer, size_t size, size_t nmemb,
         }
         ctx->receivedAnyBytes = true;
         ctx->lastProgressAt = std::chrono::steady_clock::now();
-        if (ctx->onData) {
-            if (ctx->onData(std::string_view(buffer, total)) ==
+        if (ctx->responseSink) {
+            if (ctx->responseSink.onData(std::string_view(buffer, total)) ==
                 StreamControl::Stop) {
                 ctx->stoppedByCallback = true;
                 return 0;
