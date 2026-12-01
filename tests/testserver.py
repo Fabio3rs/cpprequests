@@ -156,7 +156,7 @@ def multi_cookie_route():
     return resp, 200
 
 
-@app.route('/redirect_to', methods=['GET', 'POST'])
+@app.route('/redirect_to', methods=['GET', 'POST', 'PUT', 'PATCH'])
 def redirect_to_route():
     code = int(request.args.get('code', 302))
     target = request.args.get('target', '/get')

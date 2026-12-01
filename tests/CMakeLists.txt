@@ -1,10 +1,15 @@
 set(CPPREQUESTS_TEST_SOURCES
     test.cpp
-    test_CurlHttpRequest.cpp
-    test_stabilization.cpp
 )
 
-if(CPPREQUESTS_HAS_POCO)
+if(NLOHMANN_JSON_AVAILABLE)
+    list(APPEND CPPREQUESTS_TEST_SOURCES
+        test_CurlHttpRequest.cpp
+        test_stabilization.cpp
+    )
+endif()
+
+if(CPPREQUESTS_HAS_POCO AND NLOHMANN_JSON_AVAILABLE)
     list(APPEND CPPREQUESTS_TEST_SOURCES test_PocoHttpRequest.cpp)
 endif()
 

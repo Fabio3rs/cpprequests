@@ -1,19 +1,23 @@
 #include "CppRequests.hpp"
 #include "CurlHttpRequest.hpp"
+#ifdef CPPREQUESTS_HAS_POCO
 #include "PocoHttpRequest.hpp"
+#endif
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#if !defined(_WIN32)
 #include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #include <span>
 #include <sstream>
 #include <stop_token>
-#include <sys/socket.h>
 #include <thread>
 #include <type_traits>
-#include <unistd.h>
 #include <vector>
 
 static_assert(!std::is_copy_constructible_v<CurlHttpRequest>);
@@ -113,6 +117,7 @@ TEST(StabilizationHttp, CurlParamsUrlEncodingAndFragment) {
     EXPECT_EQ(json["params"]["empty"].get<std::string>(), "");
 }
 
+#ifdef CPPREQUESTS_HAS_POCO
 TEST(StabilizationHttp, PocoRequestIsolationAndArgs) {
     using namespace PocoRequestArgs;
     PocoHttpRequest req;
@@ -155,6 +160,7 @@ TEST(StabilizationHttp, PocoMultipartWithFieldsAndFiles) {
     EXPECT_EQ(json["data"]["a"].get<std::string>(), "1");
     EXPECT_EQ(json["data"]["b"].get<std::string>(), "2");
 }
+#endif
 
 TEST(StabilizationUnit, CurlTimeoutValidation) {
     using namespace CurlRequestArgs;
@@ -189,6 +195,7 @@ TEST(StabilizationHttp, CurlTimeoutMillisecondsAndIsolation) {
     EXPECT_EQ(resp.status, 200);
 }
 
+#ifdef CPPREQUESTS_HAS_POCO
 TEST(StabilizationHttp, PocoTimeoutMillisecondsAndConnectTimeout) {
     using namespace PocoRequestArgs;
     PocoHttpRequest req;
@@ -204,6 +211,7 @@ TEST(StabilizationHttp, PocoTimeoutMillisecondsAndConnectTimeout) {
                       Timeout{std::chrono::milliseconds(2000)});
     EXPECT_EQ(resp.status, 200);
 }
+#endif
 
 TEST(StabilizationHttp, CurlOnDataStreamsWithoutAccumulationAndIsolates) {
     using namespace CurlRequestArgs;
@@ -249,6 +257,7 @@ TEST(StabilizationHttp, CurlOnDataStopAndExceptionSafety) {
     EXPECT_EQ(recovered.status, 200);
 }
 
+#ifdef CPPREQUESTS_HAS_POCO
 TEST(StabilizationHttp, PocoOnDataStreamsAndStopsCleanly) {
     using namespace PocoRequestArgs;
     PocoHttpRequest req;
@@ -265,6 +274,7 @@ TEST(StabilizationHttp, PocoOnDataStreamsAndStopsCleanly) {
     EXPECT_EQ(normalResp.status, 200);
     EXPECT_FALSE(normalResp.text.empty());
 }
+#endif
 
 TEST(StabilizationUnit, CurlStopTokenAlreadyRequestedAndIdleValidation) {
     using namespace CurlRequestArgs;
@@ -407,6 +417,7 @@ TEST(StabilizationHttp, CurlOnSseStreamsAndSkipsHttpErrors) {
     EXPECT_EQ(errResp.json()["error"].get<std::string>(), "bad request");
 }
 
+#ifdef CPPREQUESTS_HAS_POCO
 TEST(StabilizationHttp, PocoOnSseStreamsAndSkipsHttpErrors) {
     using namespace PocoRequestArgs;
     PocoHttpRequest req;
@@ -429,6 +440,7 @@ TEST(StabilizationHttp, PocoOnSseStreamsAndSkipsHttpErrors) {
     EXPECT_TRUE(events.empty());
     EXPECT_EQ(errResp.json()["error"].get<std::string>(), "bad request");
 }
+#endif
 
 TEST(StabilizationHttp, CurlSaveToStreamAndSaveToFile) {
     using namespace CurlRequestArgs;
@@ -462,6 +474,7 @@ TEST(StabilizationHttp, CurlSaveToStreamAndSaveToFile) {
         std::runtime_error);
 }
 
+#ifdef CPPREQUESTS_HAS_POCO
 TEST(StabilizationHttp, PocoSaveToStreamAndSaveToFile) {
     using namespace PocoRequestArgs;
     PocoHttpRequest req;
@@ -493,6 +506,7 @@ TEST(StabilizationHttp, PocoSaveToStreamAndSaveToFile) {
                     SaveToFile{"/nonexistent_dir_cpprequests/out.txt"}),
         std::runtime_error);
 }
+#endif
 
 TEST(StabilizationUnit, SseParserEdgeCasesAndDefaults) {
     std::vector<SseEvent> events;
@@ -567,6 +581,7 @@ TEST(StabilizationHttp, CurlStoppedByCallbackIdleZeroAndSseContentType) {
     EXPECT_EQ(jsonResp.json()["method"].get<std::string>(), "GET");
 }
 
+#ifdef CPPREQUESTS_HAS_POCO
 TEST(StabilizationHttp, PocoStreamingLatencyTimeoutIsolationAndSseContentType) {
     using namespace PocoRequestArgs;
     PocoHttpRequest req;
@@ -653,6 +668,7 @@ TEST(StabilizationHttp, PocoStreamingLatencyTimeoutIsolationAndSseContentType) {
     EXPECT_TRUE(events.empty());
     EXPECT_EQ(jsonResp.json()["method"].get<std::string>(), "GET");
 }
+#endif
 
 TEST(StabilizationUnit, UnifiedFormAndBodyConflictDetection) {
     {
@@ -674,6 +690,7 @@ TEST(StabilizationUnit, UnifiedFormAndBodyConflictDetection) {
                               Multipart{Field{"a", "1"}}),
                      std::logic_error);
     }
+#ifdef CPPREQUESTS_HAS_POCO
     {
         using namespace PocoRequestArgs;
         const Form f{Field{"grant_type", "authorization_code"},
@@ -689,6 +706,7 @@ TEST(StabilizationUnit, UnifiedFormAndBodyConflictDetection) {
                               Json(std::string("{}")), Form{Field{"a", "1"}}),
                      std::logic_error);
     }
+#endif
 }
 
 TEST(StabilizationHttp, CurlMultipartAndBinaryRawDataIntegrity) {
@@ -717,6 +735,7 @@ TEST(StabilizationHttp, CurlMultipartAndBinaryRawDataIntegrity) {
               std::string("A\0B\0C", 5));
 }
 
+#ifdef CPPREQUESTS_HAS_POCO
 TEST(StabilizationHttp, PocoBinaryRawDataIntegrity) {
     using namespace PocoRequestArgs;
     PocoHttpRequest req;
@@ -729,6 +748,7 @@ TEST(StabilizationHttp, PocoBinaryRawDataIntegrity) {
     EXPECT_EQ(rawResp.json()["raw_data"].get<std::string>(),
               std::string("A\0B\0C", 5));
 }
+#endif
 
 TEST(StabilizationUnit, FieldsMultiplicityMetadataValidationAndRawDataSpan) {
     const RequestBody::Fields repeated{
@@ -755,9 +775,11 @@ TEST(StabilizationUnit, FieldsMultiplicityMetadataValidationAndRawDataSpan) {
     const CurlRequestArgs::RawData curlSpanRaw{std::span<const uint8_t>{bytes},
                                                "application/octet-stream"};
     EXPECT_EQ(curlSpanRaw.body, bytes);
+#ifdef CPPREQUESTS_HAS_POCO
     const PocoRequestArgs::RawData pocoSpanRaw{std::span<const uint8_t>{bytes},
                                                "application/octet-stream"};
     EXPECT_EQ(pocoSpanRaw.body, bytes);
+#endif
 }
 
 namespace {
@@ -915,6 +937,7 @@ struct CurlTag {
     using OnHeaders = CurlRequestArgs::OnHeaders;
 };
 
+#ifdef CPPREQUESTS_HAS_POCO
 struct PocoTag {
     template <class... P> using Multipart = PocoRequestArgs::Multipart<P...>;
     using Field = PocoRequestArgs::Field;
@@ -929,15 +952,18 @@ struct PocoTag {
     using MaxResponseSize = PocoRequestArgs::MaxResponseSize;
     using OnHeaders = PocoRequestArgs::OnHeaders;
 };
+#endif
 } // namespace
 
 TEST(StabilizationHttp, SharedMultipartIntegrityAndEdgeCasesCurl) {
     runSharedMultipartSuite<CurlHttpRequest, CurlTag>();
 }
 
+#ifdef CPPREQUESTS_HAS_POCO
 TEST(StabilizationHttp, SharedMultipartIntegrityAndEdgeCasesPoco) {
     runSharedMultipartSuite<PocoHttpRequest, PocoTag>();
 }
+#endif
 
 TEST(StabilizationUnit, HeaderValidationCustomModifierAndRedirectHelpers) {
     CurlHttpRequest curlReq;
@@ -946,13 +972,6 @@ TEST(StabilizationUnit, HeaderValidationCustomModifierAndRedirectHelpers) {
     EXPECT_THROW(curlReq.setHeader("Bad:Name", "1"), std::invalid_argument);
     EXPECT_THROW(curlReq.setHeader("X-Ok", "val\x01"), std::invalid_argument);
 
-    PocoHttpRequest pocoReq;
-    EXPECT_THROW(pocoReq.setHeader("", "1"), std::invalid_argument);
-    EXPECT_THROW(pocoReq.setHeader("Bad Name", "1"), std::invalid_argument);
-    EXPECT_THROW(pocoReq.setHeader("X-Ok", "val\r\n"), std::invalid_argument);
-
-    // Custom modifier calling setHeader("Content-Type", ...) must not bypass
-    // framing validation when combined with Multipart.
     auto customContentType = [](auto &req) {
         req.setHeader("Content-Type", "application/json");
     };
@@ -961,26 +980,53 @@ TEST(StabilizationUnit, HeaderValidationCustomModifierAndRedirectHelpers) {
                                      CurlRequestArgs::Field{"a", "1"}},
                                  customContentType),
                  std::logic_error);
+
+#ifdef CPPREQUESTS_HAS_POCO
+    PocoHttpRequest pocoReq;
+    EXPECT_THROW(pocoReq.setHeader("", "1"), std::invalid_argument);
+    EXPECT_THROW(pocoReq.setHeader("Bad Name", "1"), std::invalid_argument);
+    EXPECT_THROW(pocoReq.setHeader("X-Ok", "val\r\n"), std::invalid_argument);
+
     EXPECT_THROW(pocoReq.request("POST", "http://127.0.0.1:5000/post",
                                  PocoRequestArgs::Multipart{
                                      PocoRequestArgs::Field{"a", "1"}},
                                  customContentType),
                  std::logic_error);
+#endif
 
-    // Origin & redirect URL helpers
-    EXPECT_EQ(RequestDetail::parseOrigin("HTTPS://API.Example.com/v1"),
+    // Native CURLU relative & origin resolution
+    const auto rQuery = CurlDetail::resolveAndInspectRedirect(
+        "https://API.Example.com/api/items?page=1", "?page=2");
+    EXPECT_EQ(rQuery.nextUrl, "https://API.Example.com/api/items?page=2");
+    EXPECT_EQ(rQuery.fromOrigin,
               (RequestDetail::ParsedOrigin{"https", "api.example.com", 443}));
-    EXPECT_EQ(RequestDetail::parseOrigin("http://127.0.0.1:5000/a"),
-              (RequestDetail::ParsedOrigin{"http", "127.0.0.1", 5000}));
-    EXPECT_EQ(RequestDetail::resolveRedirectUrl(
-                  "https://api.example.com/v1/chat", "/v2/models"),
-              "https://api.example.com/v2/models");
+    EXPECT_EQ(rQuery.toOrigin, rQuery.fromOrigin);
+
+    const auto rDotDot = CurlDetail::resolveAndInspectRedirect(
+        "http://127.0.0.1:5000/api/v1/items", "../users");
+    EXPECT_EQ(rDotDot.nextUrl, "http://127.0.0.1:5000/api/users");
+
+    // Redirect policy: cross-origin blocked by default, PUT/PATCH body blocked
+    // on 301/302 cross-origin too
+    const RequestDetail::ParsedOrigin o1{"http", "127.0.0.1", 5000};
+    const RequestDetail::ParsedOrigin o2{"http", "127.0.0.1", 5001};
+    EXPECT_THROW(RequestDetail::evaluateRedirectPolicy(302, "GET", false, o1,
+                                                       o2, false, false),
+                 std::runtime_error);
+    EXPECT_THROW(RequestDetail::evaluateRedirectPolicy(301, "PUT", true, o1, o2,
+                                                       true, false),
+                 std::runtime_error);
+    EXPECT_THROW(RequestDetail::evaluateRedirectPolicy(302, "PATCH", true, o1,
+                                                       o2, true, false),
+                 std::runtime_error);
+
     EXPECT_TRUE(RequestDetail::isSensitiveHeader("Authorization"));
     EXPECT_TRUE(RequestDetail::isSensitiveHeader("X-Api-Key"));
     EXPECT_TRUE(RequestDetail::isSensitiveHeader("Cookie"));
     EXPECT_FALSE(RequestDetail::isSensitiveHeader("Accept"));
 }
 
+#if !defined(_WIN32)
 namespace {
 template <class RequestT, class ArgsTag>
 void runSharedHeaderAndRedirectSuite() {
@@ -1020,43 +1066,131 @@ void runSharedHeaderAndRedirectSuite() {
     EXPECT_EQ(redir307.json()["method"], "POST");
     EXPECT_EQ(redir307.json()["body"], "{\"x\":1}");
 
-    // Cross-origin redirect (127.0.0.1 -> localhost) strips sensitive headers
-    const auto crossRedir =
-        req.request("GET",
-                    "http://127.0.0.1:5000/redirect_to?code=302&target="
-                    "http://localhost:5000/echo_headers",
-                    typename ArgsTag::FollowRedirects{true, 5},
-                    typename ArgsTag::Headers{{
-                        {"Authorization", "Bearer secret-token"},
-                        {"Cookie", "session=xyz"},
-                        {"X-Api-Key", "sk-secret"},
-                        {"X-Custom-Safe", "hello"},
-                    }});
-    EXPECT_EQ(crossRedir.status, 200);
-    const auto hdrs = crossRedir.json()["headers"];
-    EXPECT_FALSE(hdrs.contains("Authorization"));
-    EXPECT_FALSE(hdrs.contains("Cookie"));
-    EXPECT_FALSE(hdrs.contains("X-Api-Key"));
-    EXPECT_EQ(hdrs["X-Custom-Safe"], "hello");
+    // Second loopback origin on 127.0.0.1:<portB> (avoids localhost ::1 issues)
+    const int listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(listenFd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    ASSERT_EQ(
+        ::bind(listenFd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+    ASSERT_EQ(::listen(listenFd, 4), 0);
+    socklen_t len = sizeof(addr);
+    ASSERT_EQ(
+        ::getsockname(listenFd, reinterpret_cast<sockaddr *>(&addr), &len), 0);
+    const int portB = ntohs(addr.sin_port);
 
-    // Cross-origin 307 with body is blocked
+    std::atomic<bool> stopSrv{false};
+    std::jthread srvThread([&](std::stop_token) {
+        while (!stopSrv.load()) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(listenFd, &rfds);
+            timeval tv{0, 50000};
+            if (::select(listenFd + 1, &rfds, nullptr, nullptr, &tv) <= 0) {
+                continue;
+            }
+            const int clientFd = ::accept(listenFd, nullptr, nullptr);
+            if (clientFd < 0) {
+                continue;
+            }
+            std::array<char, 4096> buf{};
+            const ssize_t n = ::recv(clientFd, buf.data(), buf.size(), 0);
+            if (n > 0) {
+                const std::string raw(buf.data(), static_cast<size_t>(n));
+                const bool hasAuth =
+                    raw.find("Authorization:") != std::string::npos;
+                const bool hasCookie = raw.find("Cookie:") != std::string::npos;
+                const bool hasApiKey =
+                    raw.find("X-Api-Key:") != std::string::npos;
+                const bool hasSafe =
+                    raw.find("X-Custom-Safe: hello") != std::string::npos;
+                const std::string body =
+                    std::string("{\"auth\":") + (hasAuth ? "true" : "false") +
+                    ",\"cookie\":" + (hasCookie ? "true" : "false") +
+                    ",\"api_key\":" + (hasApiKey ? "true" : "false") +
+                    ",\"safe\":" + (hasSafe ? "true" : "false") + "}";
+                const std::string resp =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    "Content-Length: " +
+                    std::to_string(body.size()) + "\r\n\r\n" + body;
+                (void)::send(clientFd, resp.data(), resp.size(), 0);
+            }
+            ::close(clientFd);
+        }
+    });
+
+    const std::string targetOriginB =
+        "http://127.0.0.1:" + std::to_string(portB) + "/echo";
+
+    // Cross-origin redirect blocked by default when allowCrossOrigin == false
     EXPECT_THROW(
-        req.request("POST",
-                    "http://127.0.0.1:5000/redirect_to?code=307&target="
-                    "http://localhost:5000/echo_headers",
-                    typename ArgsTag::FollowRedirects{true, 5},
+        req.request("GET",
+                    "http://127.0.0.1:5000/redirect_to?code=302&target=" +
+                        targetOriginB,
+                    typename ArgsTag::FollowRedirects{true, 5, false}),
+        std::runtime_error);
+
+    // Cross-origin redirect with allowCrossOrigin == true strips credentials
+    const auto crossRedir = req.request(
+        "GET",
+        "http://127.0.0.1:5000/redirect_to?code=302&target=" + targetOriginB,
+        typename ArgsTag::FollowRedirects{true, 5, true},
+        typename ArgsTag::Headers{{
+            {"Authorization", "Bearer secret-token"},
+            {"Cookie", "session=xyz"},
+            {"X-Api-Key", "sk-secret"},
+            {"X-Custom-Safe", "hello"},
+        }});
+    EXPECT_EQ(crossRedir.status, 200);
+    const nlohmann::json crossJson = crossRedir.json();
+    EXPECT_FALSE(crossJson["auth"].get<bool>());
+    EXPECT_FALSE(crossJson["cookie"].get<bool>());
+    EXPECT_FALSE(crossJson["api_key"].get<bool>());
+    EXPECT_TRUE(crossJson["safe"].get<bool>());
+
+    // Cross-origin 302 PUT with body and 307 POST with body are both blocked
+    EXPECT_THROW(
+        req.request("PUT",
+                    "http://127.0.0.1:5000/redirect_to?code=302&target=" +
+                        targetOriginB,
+                    typename ArgsTag::FollowRedirects{true, 5, true},
                     typename ArgsTag::Json(std::string("{\"secret\":1}"))),
         std::runtime_error);
+    EXPECT_THROW(
+        req.request("POST",
+                    "http://127.0.0.1:5000/redirect_to?code=307&target=" +
+                        targetOriginB,
+                    typename ArgsTag::FollowRedirects{true, 5, true},
+                    typename ArgsTag::Json(std::string("{\"secret\":1}"))),
+        std::runtime_error);
+
+    stopSrv.store(true);
+    srvThread.join();
+    ::close(listenFd);
 }
 } // namespace
 
 TEST(StabilizationHttp, SharedHeadersAndRedirectSecurityCurl) {
     runSharedHeaderAndRedirectSuite<CurlHttpRequest, CurlTag>();
+
+    // Params must NOT be reapplied onto redirect target URL
+    CurlHttpRequest req;
+    const auto resp = req.request(
+        "GET", "http://127.0.0.1:5000/redirect_to?code=302&target=/get",
+        CurlRequestArgs::Params{{{"access_token", "top-secret"}}},
+        CurlRequestArgs::FollowRedirects{true, 5});
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_FALSE(resp.json()["params"].contains("access_token"));
 }
 
+#ifdef CPPREQUESTS_HAS_POCO
 TEST(StabilizationHttp, SharedHeadersAndRedirectSecurityPoco) {
     runSharedHeaderAndRedirectSuite<PocoHttpRequest, PocoTag>();
 }
+#endif
+#endif
 
 TEST(StabilizationUnit, RawDataByteConstraintsAndMemoryHelpers) {
     // ByteLike concept prevents silent narrowing of larger integer types
@@ -1174,10 +1308,13 @@ TEST(StabilizationHttp, SharedMemoryAndMultipartMethodsCurl) {
     runSharedMemoryAndMethodsSuite<CurlHttpRequest, CurlTag>();
 }
 
+#ifdef CPPREQUESTS_HAS_POCO
 TEST(StabilizationHttp, SharedMemoryAndMultipartMethodsPoco) {
     runSharedMemoryAndMethodsSuite<PocoHttpRequest, PocoTag>();
 }
+#endif
 
+#if !defined(_WIN32)
 TEST(StabilizationHttp, CurlProxyWithCurlMultithreadAndTlsIsolation) {
     using namespace CurlRequestArgs;
 
@@ -1365,6 +1502,7 @@ TEST(StabilizationHttp, CurlProxyWithCurlMultithreadAndTlsIsolation) {
     std::error_code ec;
     std::filesystem::remove_all(tlsDir, ec);
 }
+#endif
 
 TEST(StabilizationUnit, RetryAfterParsingAndSystematicSseFragmentation) {
     EXPECT_EQ(RequestDetail::parseRetryAfter("120"), std::chrono::seconds(120));
@@ -1421,6 +1559,13 @@ template <class RequestT, class ArgsTag> void runSharedErrorsAndLimitsSuite() {
                  std::runtime_error);
     EXPECT_EQ(req.request("GET", "http://127.0.0.1:5000/get").status, 200);
 
+    // MaxResponseSize also enforced on OnSse non-SSE fallback (/sse_error)
+    EXPECT_THROW(req.request("GET", "http://127.0.0.1:5000/sse_error",
+                             typename ArgsTag::MaxResponseSize{5},
+                             typename ArgsTag::OnSse{[](const SseEvent &) {}}),
+                 std::runtime_error);
+    EXPECT_EQ(req.request("GET", "http://127.0.0.1:5000/get").status, 200);
+
     // OnHeaders receives status and headers
     int hdrStatus = 0;
     std::string hdrCtype;
@@ -1462,11 +1607,32 @@ TEST(StabilizationHttp, SharedErrorsRetryAfterAndLimitsCurl) {
     } catch (const CurlError &ex) {
         EXPECT_EQ(ex.category(), TransportErrorCategory::Cancelled);
     }
+
+    // SaveToFile with pre-cancelled StopToken must NOT truncate existing file
+    const auto keepPath = std::filesystem::temp_directory_path() /
+                          "cpprequests_no_truncate_test.txt";
+    {
+        std::ofstream ofs(keepPath, std::ios::binary | std::ios::trunc);
+        ofs << "preserve-me";
+    }
+    EXPECT_THROW(req.request("GET", "http://127.0.0.1:5000/stream",
+                             CurlRequestArgs::StopToken{stop.get_token()},
+                             CurlRequestArgs::SaveToFile{keepPath}),
+                 CurlError);
+    {
+        std::ifstream ifs(keepPath, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(ifs)),
+                            std::istreambuf_iterator<char>());
+        EXPECT_EQ(content, "preserve-me");
+    }
+    std::filesystem::remove(keepPath);
 }
 
+#ifdef CPPREQUESTS_HAS_POCO
 TEST(StabilizationHttp, SharedErrorsRetryAfterAndLimitsPoco) {
     runSharedErrorsAndLimitsSuite<PocoHttpRequest, PocoTag>();
 }
+#endif
 
 TEST(StabilizationHttp, OpenAiTransportExperimentalIntegration) {
     using namespace RequestArgs;

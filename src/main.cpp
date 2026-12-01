@@ -6,10 +6,12 @@ int main() {
 
     HttpRequest request;
 
-    request.get("http://127.0.0.1:5000/get");
+    const auto resp = request.request("GET", "http://127.0.0.1:5000/get");
 
-    auto response = request.getResponseJson();
-
-    std::cout << response.dump(4) << std::endl;
+#ifdef CPPREQUEST_ENABLE_NLOHMANN_JSON
+    std::cout << resp.json().dump(4) << std::endl;
+#else
+    std::cout << resp.text << std::endl;
+#endif
     return 0;
 }

@@ -15,6 +15,65 @@ void ensureCurlGlobalInit() {
 }
 } // namespace
 
+namespace CurlDetail {
+namespace {
+struct CurlUrlGuard {
+    CURLU *u{curl_url()};
+    CurlUrlGuard() {
+        if (!u) {
+            throw std::bad_alloc{};
+        }
+    }
+    ~CurlUrlGuard() noexcept { curl_url_cleanup(u); }
+    CurlUrlGuard(const CurlUrlGuard &) = delete;
+    CurlUrlGuard &operator=(const CurlUrlGuard &) = delete;
+};
+
+struct CurlStrGuard {
+    char *ptr{nullptr};
+    ~CurlStrGuard() noexcept { curl_free(ptr); }
+};
+
+std::string getUrlPart(CURLU *u, CURLUPart part, unsigned int flags = 0) {
+    CurlStrGuard s;
+    const CURLUcode rc = curl_url_get(u, part, &s.ptr, flags);
+    if (rc != CURLUE_OK || !s.ptr) {
+        throw std::invalid_argument("Failed to parse URL component");
+    }
+    return std::string(s.ptr);
+}
+
+RequestDetail::ParsedOrigin extractOrigin(CURLU *u) {
+    std::string scheme =
+        RequestDetail::toLowerAscii(getUrlPart(u, CURLUPART_SCHEME));
+    if (scheme != "http" && scheme != "https") {
+        throw std::invalid_argument("Unsupported URI scheme: " + scheme);
+    }
+    std::string host =
+        RequestDetail::toLowerAscii(getUrlPart(u, CURLUPART_HOST));
+    const int port =
+        std::stoi(getUrlPart(u, CURLUPART_PORT, CURLU_DEFAULT_PORT));
+    return RequestDetail::ParsedOrigin{std::move(scheme), std::move(host),
+                                       port};
+}
+} // namespace
+
+ResolvedRedirect resolveAndInspectRedirect(const std::string &baseUrl,
+                                           const std::string &location) {
+    CurlUrlGuard url;
+    if (curl_url_set(url.u, CURLUPART_URL, baseUrl.c_str(), 0) != CURLUE_OK) {
+        throw std::invalid_argument("Invalid base URL: " + baseUrl);
+    }
+    const auto fromOrigin = extractOrigin(url.u);
+    if (curl_url_set(url.u, CURLUPART_URL, location.c_str(), 0) != CURLUE_OK) {
+        throw std::invalid_argument("Invalid redirect Location: " + location);
+    }
+    const auto toOrigin = extractOrigin(url.u);
+    std::string nextUrl = getUrlPart(url.u, CURLUPART_URL);
+    return ResolvedRedirect{std::move(nextUrl), fromOrigin, toOrigin};
+}
+} // namespace CurlDetail
+
 CurlHttpRequest::CurlHttpRequest() {
     ensureCurlGlobalInit();
     curl = CurlDetail::curlraii_t{curl_easy_init()};
@@ -252,12 +311,9 @@ size_t CurlHttpRequest::writeCallback(char *buffer, size_t size, size_t nmemb,
             }
             return total;
         }
-        if (ctx->maxResponseSize > 0 &&
-            ctx->responseBody.size() + total > ctx->maxResponseSize) {
-            throw std::runtime_error(
-                "Response body exceeded MaxResponseSize limit");
-        }
-        ctx->responseBody.append(buffer, total);
+        RequestDetail::appendResponseChunk(ctx->responseBody,
+                                           std::string_view(buffer, total),
+                                           ctx->maxResponseSize);
         return total;
     } catch (...) {
         ctx->callbackException = std::current_exception();

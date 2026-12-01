@@ -327,14 +327,6 @@ inline bool isSensitiveHeader(std::string_view name) {
            containsIgnoreCase(name, "cookie");
 }
 
-struct ParsedOrigin {
-    std::string scheme;
-    std::string host;
-    int port{0};
-
-    bool operator==(const ParsedOrigin &other) const = default;
-};
-
 inline std::string toLowerAscii(std::string_view s) {
     std::string out(s);
     for (char &ch : out) {
@@ -343,87 +335,49 @@ inline std::string toLowerAscii(std::string_view s) {
     return out;
 }
 
-inline ParsedOrigin parseOrigin(std::string_view url) {
-    const std::size_t schemeEnd = url.find("://");
-    if (schemeEnd == std::string_view::npos) {
-        throw std::invalid_argument("Invalid URL (missing scheme): " +
-                                    std::string(url));
-    }
-    std::string scheme = toLowerAscii(url.substr(0, schemeEnd));
-    if (scheme != "http" && scheme != "https") {
-        throw std::invalid_argument("Unsupported URI scheme: " + scheme);
-    }
-    const std::size_t authStart = schemeEnd + 3;
-    const std::size_t authEnd = url.find_first_of("/?#", authStart);
-    std::string_view authority =
-        authEnd == std::string_view::npos
-            ? url.substr(authStart)
-            : url.substr(authStart, authEnd - authStart);
-
-    // Strip userinfo if present
-    const std::size_t atPos = authority.rfind('@');
-    if (atPos != std::string_view::npos) {
-        authority = authority.substr(atPos + 1);
-    }
-
+struct ParsedOrigin {
+    std::string scheme;
     std::string host;
-    int port = (scheme == "https") ? 443 : 80;
+    int port{0};
 
-    if (!authority.empty() && authority.front() == '[') {
-        const std::size_t closeBracket = authority.find(']');
-        if (closeBracket == std::string_view::npos) {
-            throw std::invalid_argument("Invalid IPv6 host in URL");
-        }
-        host = toLowerAscii(authority.substr(0, closeBracket + 1));
-        if (closeBracket + 1 < authority.size() &&
-            authority[closeBracket + 1] == ':') {
-            port = std::stoi(std::string(authority.substr(closeBracket + 2)));
-        }
-    } else {
-        const std::size_t colonPos = authority.rfind(':');
-        if (colonPos != std::string_view::npos) {
-            host = toLowerAscii(authority.substr(0, colonPos));
-            port = std::stoi(std::string(authority.substr(colonPos + 1)));
-        } else {
-            host = toLowerAscii(authority);
-        }
-    }
+    bool operator==(const ParsedOrigin &other) const = default;
+};
 
-    return ParsedOrigin{std::move(scheme), std::move(host), port};
-}
+struct RedirectDecision {
+    std::string nextMethod;
+    bool suppressBody{false};
+    bool stripSensitiveHeaders{false};
+};
 
-inline std::string resolveRedirectUrl(std::string_view baseUrl,
-                                      std::string_view location) {
-    if (location.find("://") != std::string_view::npos) {
-        return std::string(location);
+inline RedirectDecision
+evaluateRedirectPolicy(int status, std::string_view currentMethod, bool hadBody,
+                       const ParsedOrigin &fromOrigin,
+                       const ParsedOrigin &toOrigin, bool allowCrossOrigin,
+                       bool allowDowngrade) {
+    if (!allowDowngrade && fromOrigin.scheme == "https" &&
+        toOrigin.scheme == "http") {
+        throw std::runtime_error(
+            "Redirect downgrade from HTTPS to HTTP blocked");
     }
-    const std::size_t schemeEnd = baseUrl.find("://");
-    const std::size_t authStart = schemeEnd + 3;
-    const std::size_t pathStart = baseUrl.find_first_of("/?#", authStart);
-    const std::string_view originPart = pathStart == std::string_view::npos
-                                            ? baseUrl
-                                            : baseUrl.substr(0, pathStart);
-    if (location.rfind("//", 0) == 0) {
-        return std::string(baseUrl.substr(0, schemeEnd + 1)) +
-               std::string(location);
+    const bool crossedOrigin = !(fromOrigin == toOrigin);
+    if (crossedOrigin && !allowCrossOrigin) {
+        throw std::runtime_error(
+            "Cross-origin redirect blocked by default policy");
     }
-    if (!location.empty() && location.front() == '/') {
-        return std::string(originPart) + std::string(location);
+    RedirectDecision decision;
+    decision.nextMethod = std::string(currentMethod);
+    decision.stripSensitiveHeaders = crossedOrigin;
+    if (status == 303 ||
+        ((status == 301 || status == 302) && currentMethod == "POST")) {
+        if (currentMethod != "HEAD") {
+            decision.nextMethod = "GET";
+        }
+        decision.suppressBody = true;
+    } else if (crossedOrigin && hadBody) {
+        throw std::runtime_error(
+            "Cross-origin redirect with request body blocked");
     }
-    std::string basePath = pathStart == std::string_view::npos
-                               ? "/"
-                               : std::string(baseUrl.substr(pathStart));
-    const std::size_t queryPos = basePath.find_first_of("?#");
-    if (queryPos != std::string::npos) {
-        basePath.resize(queryPos);
-    }
-    const std::size_t lastSlash = basePath.rfind('/');
-    if (lastSlash != std::string::npos) {
-        basePath.resize(lastSlash + 1);
-    } else {
-        basePath = "/";
-    }
-    return std::string(originPart) + basePath + std::string(location);
+    return decision;
 }
 
 inline bool isRedirectStatus(int status) {

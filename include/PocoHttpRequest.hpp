@@ -178,6 +178,7 @@ class PocoHttpRequest {
         int redirectsRemaining = maxRedirects;
         bool redirectSuppressBody = false;
         bool redirectStripSensitive = false;
+        bool allowCrossOriginRedirect = false;
         bool allowRedirectDowngrade = false;
         bool effectiveFollowRedirects = followRedirects;
         bool firstHop = true;
@@ -246,6 +247,7 @@ class PocoHttpRequest {
                     self.requestConnectTimeout.reset();
                     self.requestFollowRedirects.reset();
                     self.requestMaxRedirects.reset();
+                    self.requestAllowCrossOrigin.reset();
                     self.requestAllowDowngrade.reset();
                     self.requestProxy.reset();
                 }
@@ -264,6 +266,7 @@ class PocoHttpRequest {
                     self.requestConnectTimeout.reset();
                     self.requestFollowRedirects.reset();
                     self.requestMaxRedirects.reset();
+                    self.requestAllowCrossOrigin.reset();
                     self.requestAllowDowngrade.reset();
                     self.requestProxy.reset();
                 }
@@ -279,6 +282,7 @@ class PocoHttpRequest {
                                                   rawDataHasContentType);
             effectiveFollowRedirects =
                 requestFollowRedirects.value_or(followRedirects);
+            allowCrossOriginRedirect = requestAllowCrossOrigin.value_or(false);
             allowRedirectDowngrade = requestAllowDowngrade.value_or(false);
             if (firstHop) {
                 redirectsRemaining = requestMaxRedirects.value_or(maxRedirects);
@@ -311,18 +315,20 @@ class PocoHttpRequest {
                         session->setProxy("", 0);
                     }
                 } else {
-                    const auto proxyOrigin =
-                        RequestDetail::parseOrigin(*effectiveProxy);
-                    if (proxyOrigin.scheme != "http") {
+                    const Poco::URI proxyUri(*effectiveProxy);
+                    const std::string proxyScheme =
+                        RequestDetail::toLowerAscii(proxyUri.getScheme());
+                    if (proxyScheme != "http") {
                         throw std::invalid_argument(
                             "Poco backend only supports http:// proxies");
                     }
-                    if (session->getProxyHost() != proxyOrigin.host ||
-                        session->getProxyPort() !=
-                            static_cast<Poco::UInt16>(proxyOrigin.port)) {
-                        session->setProxy(
-                            proxyOrigin.host,
-                            static_cast<Poco::UInt16>(proxyOrigin.port));
+                    const std::string proxyHost =
+                        RequestDetail::toLowerAscii(proxyUri.getHost());
+                    const auto proxyPort =
+                        static_cast<Poco::UInt16>(proxyUri.getPort());
+                    if (session->getProxyHost() != proxyHost ||
+                        session->getProxyPort() != proxyPort) {
+                        session->setProxy(proxyHost, proxyPort);
                     }
                 }
             } else if (!session->getProxyHost().empty()) {
@@ -362,6 +368,7 @@ class PocoHttpRequest {
                 }
 
                 if (activeOnData && !willRedirect) {
+                    bool receivedAny = false;
                     std::array<char, 8192> buf{};
                     auto *sb = is.rdbuf();
                     while (sb) {
@@ -387,14 +394,24 @@ class PocoHttpRequest {
                                 n += sb->sgetn(buf.data() + 1, toRead);
                             }
                         }
-                        if (n > 0 &&
-                            activeOnData(std::string_view(
-                                buf.data(), static_cast<std::size_t>(n))) ==
+                        if (n > 0) {
+                            receivedAny = true;
+                            if (activeOnData(std::string_view(
+                                    buf.data(), static_cast<std::size_t>(n))) ==
                                 StreamControl::Stop) {
+                                stoppedByCallback = true;
+                                session.reset();
+                                sessionScheme.clear();
+                                break;
+                            }
+                        }
+                    }
+                    if (!stoppedByCallback && !receivedAny) {
+                        if (activeOnData(std::string_view{}) ==
+                            StreamControl::Stop) {
                             stoppedByCallback = true;
                             session.reset();
                             sessionScheme.clear();
-                            break;
                         }
                     }
                 } else if (willRedirect || activeMaxResponseSize == 0) {
@@ -409,12 +426,9 @@ class PocoHttpRequest {
                            is.gcount() > 0) {
                         const auto count =
                             static_cast<std::size_t>(is.gcount());
-                        if (responseBody.size() + count >
-                            activeMaxResponseSize) {
-                            throw std::runtime_error(
-                                "Response body exceeded MaxResponseSize limit");
-                        }
-                        responseBody.append(buf.data(), count);
+                        RequestDetail::appendResponseChunk(
+                            responseBody, std::string_view(buf.data(), count),
+                            activeMaxResponseSize);
                     }
                 }
             } catch (const Poco::Exception &ex) {
@@ -437,33 +451,32 @@ class PocoHttpRequest {
                     throw std::runtime_error(
                         "Poco HTTP error: Maximum redirect limit exceeded");
                 }
-                const std::string nextUrl = RequestDetail::resolveRedirectUrl(
-                    currentUrl, response.get("Location"));
-                const auto fromOrigin = RequestDetail::parseOrigin(currentUrl);
-                const auto toOrigin = RequestDetail::parseOrigin(nextUrl);
-                if (!allowRedirectDowngrade && fromOrigin.scheme == "https" &&
-                    toOrigin.scheme == "http") {
-                    throw std::runtime_error(
-                        "Redirect downgrade from HTTPS to HTTP blocked");
+                const RequestDetail::ParsedOrigin fromOrigin{
+                    RequestDetail::toLowerAscii(uri.getScheme()),
+                    RequestDetail::toLowerAscii(uri.getHost()),
+                    static_cast<int>(uri.getPort())};
+                Poco::URI targetUri(uri);
+                targetUri.resolve(response.get("Location"));
+                const std::string targetScheme =
+                    RequestDetail::toLowerAscii(targetUri.getScheme());
+                if (targetScheme != "http" && targetScheme != "https") {
+                    throw std::invalid_argument("Unsupported URI scheme: " +
+                                                targetScheme);
                 }
-                const bool crossedOrigin = !(fromOrigin == toOrigin);
-                if (crossedOrigin) {
-                    redirectStripSensitive = true;
-                }
+                const RequestDetail::ParsedOrigin toOrigin{
+                    targetScheme,
+                    RequestDetail::toLowerAscii(targetUri.getHost()),
+                    static_cast<int>(targetUri.getPort())};
                 const bool hadBody = (bodyKind != RequestBody::BodyKind::None);
-                if (responseCode == 303 ||
-                    ((responseCode == 301 || responseCode == 302) &&
-                     currentMethod == "POST")) {
-                    if (currentMethod != "HEAD") {
-                        currentMethod = "GET";
-                    }
-                    redirectSuppressBody = true;
-                } else if ((responseCode == 307 || responseCode == 308) &&
-                           crossedOrigin && hadBody) {
-                    throw std::runtime_error(
-                        "Cross-origin redirect with request body blocked");
-                }
-                currentUrl = nextUrl;
+                const auto decision = RequestDetail::evaluateRedirectPolicy(
+                    responseCode, currentMethod, hadBody, fromOrigin, toOrigin,
+                    allowCrossOriginRedirect, allowRedirectDowngrade);
+                currentMethod = decision.nextMethod;
+                redirectSuppressBody =
+                    redirectSuppressBody || decision.suppressBody;
+                redirectStripSensitive =
+                    redirectStripSensitive || decision.stripSensitiveHeaders;
+                currentUrl = targetUri.toString();
                 continue;
             }
 
@@ -580,6 +593,7 @@ class PocoHttpRequest {
     std::optional<Poco::Timespan> requestConnectTimeout;
     std::optional<bool> requestFollowRedirects;
     std::optional<int> requestMaxRedirects;
+    std::optional<bool> requestAllowCrossOrigin;
     std::optional<bool> requestAllowDowngrade;
     std::optional<std::string> defaultProxy;
     std::optional<std::string> requestProxy;
@@ -920,6 +934,7 @@ struct FollowRedirects {
     void operator()(PocoHttpRequest &request) const {
         request.requestFollowRedirects = enable;
         request.requestMaxRedirects = max;
+        request.requestAllowCrossOrigin = allowCrossOrigin;
         request.requestAllowDowngrade = allowDowngrade;
     }
 
@@ -928,6 +943,7 @@ struct FollowRedirects {
 
     bool enable{true};
     int max{5};
+    bool allowCrossOrigin{false};
     bool allowDowngrade{false};
 };
 
@@ -1077,7 +1093,8 @@ struct OnSse {
                                 RequestDetail::isEventStreamContentType(
                                     req->response.get("Content-Type")));
             if (!isSse) {
-                req->responseBody.append(chunk);
+                RequestDetail::appendResponseChunk(req->responseBody, chunk,
+                                                   req->activeMaxResponseSize);
                 return StreamControl::Continue;
             }
             return p->feed(chunk);

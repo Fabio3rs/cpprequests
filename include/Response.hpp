@@ -52,6 +52,17 @@ inline std::function<StreamControl(std::string_view)> makeDataCallback(Fn fn) {
     }
 }
 
+inline void appendResponseChunk(std::string &buffer, std::string_view chunk,
+                                std::size_t maxResponseSize) {
+    if (maxResponseSize > 0 &&
+        chunk.size() >
+            maxResponseSize - std::min(buffer.size(), maxResponseSize)) {
+        throw std::runtime_error(
+            "Response body exceeded MaxResponseSize limit");
+    }
+    buffer.append(chunk);
+}
+
 inline std::function<StreamControl(std::string_view)>
 makeStreamWriter(std::ostream &out) {
     return [&out](std::string_view chunk) -> StreamControl {
@@ -68,16 +79,36 @@ makeStreamWriter(std::ostream &out) {
 
 inline std::function<StreamControl(std::string_view)>
 makeFileWriter(const std::filesystem::path &path) {
-    auto file = std::make_shared<std::ofstream>(path, std::ios::binary |
-                                                          std::ios::trunc);
-    if (!file->is_open()) {
-        throw std::runtime_error("Failed to open file for writing: " +
-                                 path.string());
-    }
-    auto inner = makeStreamWriter(*file);
-    return [file,
-            inner = std::move(inner)](std::string_view chunk) -> StreamControl {
-        return inner(chunk);
+    struct State {
+        std::filesystem::path filePath;
+        std::ofstream file;
+        bool opened{false};
+
+        void ensureOpen() {
+            if (!opened) {
+                file.open(filePath, std::ios::binary | std::ios::trunc);
+                if (!file.is_open()) {
+                    throw std::runtime_error(
+                        "Failed to open file for writing: " +
+                        filePath.string());
+                }
+                opened = true;
+            }
+        }
+    };
+    auto state = std::make_shared<State>(State{path, {}, false});
+    return [state](std::string_view chunk) -> StreamControl {
+        state->ensureOpen();
+        if (!chunk.empty()) {
+            state->file.write(chunk.data(),
+                              static_cast<std::streamsize>(chunk.size()));
+            if (!state->file) {
+                throw std::runtime_error(
+                    "Failed to write streamed data to file: " +
+                    state->filePath.string());
+            }
+        }
+        return StreamControl::Continue;
     };
 }
 

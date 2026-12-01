@@ -164,6 +164,15 @@ inline long toCurlSeconds(std::chrono::seconds sec, const char *label) {
     }
     return static_cast<long>(sec.count());
 }
+
+struct ResolvedRedirect {
+    std::string nextUrl;
+    RequestDetail::ParsedOrigin fromOrigin;
+    RequestDetail::ParsedOrigin toOrigin;
+};
+
+ResolvedRedirect resolveAndInspectRedirect(const std::string &baseUrl,
+                                           const std::string &location);
 } // namespace CurlDetail
 
 // RAII wrapper for curl_slist
@@ -364,8 +373,10 @@ class CurlHttpRequest {
         std::string hopUrl = url;
         bool redirectSuppressBody = false;
         bool redirectStripSensitive = false;
+        bool hopIsRedirect = false;
         long redirectsRemaining = maxRedirects;
         bool effectiveFollowRedirects = followRedirects;
+        bool allowCrossOriginRedirect = false;
         bool allowRedirectDowngrade = false;
         bool firstHop = true;
         CURLcode res = CURLE_OK;
@@ -404,6 +415,7 @@ class CurlHttpRequest {
                     self.rawDataHasContentType = false;
                     self.suppressBody = false;
                     self.stripSensitiveHeaders = false;
+                    self.isRedirectHop = false;
                     self.mime.reset();
                     self.currentUrl.clear();
                     self.currentMethod.clear();
@@ -430,6 +442,7 @@ class CurlHttpRequest {
                                      &responseCode,
                                      followRedirects,
                                      maxRedirects,
+                                     false,
                                      false};
             activeHeaderPairs = &headerPairs;
             activeTransfer = &transfer;
@@ -437,6 +450,7 @@ class CurlHttpRequest {
             currentMethod = hopMethod;
             suppressBody = redirectSuppressBody;
             stripSensitiveHeaders = redirectStripSensitive;
+            isRedirectHop = hopIsRedirect;
 
             applyVerifySsl(verifySsl);
             applyFollowRedirects(followRedirects, maxRedirects);
@@ -480,6 +494,7 @@ class CurlHttpRequest {
             RequestDetail::validateFramingHeaders(bodyKind, userFramingHeaders,
                                                   rawDataHasContentType);
             effectiveFollowRedirects = transfer.followRedirects;
+            allowCrossOriginRedirect = transfer.allowCrossOriginRedirect;
             allowRedirectDowngrade = transfer.allowRedirectDowngrade;
             if (firstHop) {
                 redirectsRemaining = transfer.maxRedirects;
@@ -526,13 +541,13 @@ class CurlHttpRequest {
                 res = CURLE_OPERATION_TIMEDOUT;
             }
 
-            if (res == CURLE_OK || transfer.stoppedByCallback) {
+            {
                 long status = 0;
-                CurlDetail::checkCurl(curl_easy_getinfo(curl.get(),
-                                                        CURLINFO_RESPONSE_CODE,
-                                                        &status),
-                                      "CURLINFO_RESPONSE_CODE");
-                responseCode = static_cast<int>(status);
+                if (curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE,
+                                      &status) == CURLE_OK &&
+                    status > 0) {
+                    responseCode = static_cast<int>(status);
+                }
             }
 
             if (logger) {
@@ -554,35 +569,21 @@ class CurlHttpRequest {
                             CURLE_TOO_MANY_REDIRECTS,
                             "cURL error: Maximum redirect limit exceeded");
                     }
-                    const std::string nextUrl =
-                        RequestDetail::resolveRedirectUrl(hopUrl, *locOpt);
-                    const auto fromOrigin = RequestDetail::parseOrigin(hopUrl);
-                    const auto toOrigin = RequestDetail::parseOrigin(nextUrl);
-                    if (!allowRedirectDowngrade &&
-                        fromOrigin.scheme == "https" &&
-                        toOrigin.scheme == "http") {
-                        throw std::runtime_error(
-                            "Redirect downgrade from HTTPS to HTTP blocked");
-                    }
-                    const bool crossedOrigin = !(fromOrigin == toOrigin);
-                    if (crossedOrigin) {
-                        redirectStripSensitive = true;
-                    }
+                    const auto redir =
+                        CurlDetail::resolveAndInspectRedirect(hopUrl, *locOpt);
                     const bool hadBody =
                         (bodyKind != RequestBody::BodyKind::None);
-                    if (responseCode == 303 ||
-                        ((responseCode == 301 || responseCode == 302) &&
-                         hopMethod == "POST")) {
-                        if (hopMethod != "HEAD") {
-                            hopMethod = "GET";
-                        }
-                        redirectSuppressBody = true;
-                    } else if ((responseCode == 307 || responseCode == 308) &&
-                               crossedOrigin && hadBody) {
-                        throw std::runtime_error(
-                            "Cross-origin redirect with request body blocked");
-                    }
-                    hopUrl = nextUrl;
+                    const auto decision = RequestDetail::evaluateRedirectPolicy(
+                        responseCode, hopMethod, hadBody, redir.fromOrigin,
+                        redir.toOrigin, allowCrossOriginRedirect,
+                        allowRedirectDowngrade);
+                    hopMethod = decision.nextMethod;
+                    redirectSuppressBody =
+                        redirectSuppressBody || decision.suppressBody;
+                    redirectStripSensitive = redirectStripSensitive ||
+                                             decision.stripSensitiveHeaders;
+                    hopIsRedirect = true;
+                    hopUrl = redir.nextUrl;
                     responseBody.clear();
                     responseHeaders.clear();
                     rawResponseHeaders.clear();
@@ -596,6 +597,13 @@ class CurlHttpRequest {
                     transfer.onHeadersFired = true;
                     transfer.onHeaders(responseCode, responseHeaders);
                 }
+                if (res == CURLE_OK && !transfer.stoppedByCallback &&
+                    transfer.onData && !transfer.receivedAnyBytes) {
+                    if (transfer.onData(std::string_view{}) ==
+                        StreamControl::Stop) {
+                        transfer.stoppedByCallback = true;
+                    }
+                }
                 stoppedByCallback = transfer.stoppedByCallback;
                 res = CURLE_OK;
                 break;
@@ -606,10 +614,12 @@ class CurlHttpRequest {
                 responseBody.size() > kMaxErrorBody
                     ? responseBody.substr(0, kMaxErrorBody)
                     : responseBody;
+            const bool partial =
+                transfer.receivedAnyBytes || transfer.lastUlNow > 0;
             throw CurlError(
                 res, "cURL error: " + std::string(curl_easy_strerror(res)),
                 responseCode, responseHeaders, std::move(boundedErrBody),
-                transfer.receivedAnyBytes);
+                partial);
         }
 
         HttpResponse httpResponse;
@@ -737,6 +747,7 @@ class CurlHttpRequest {
         int *responseCode{nullptr};
         bool followRedirects{false};
         long maxRedirects{5};
+        bool allowCrossOriginRedirect{false};
         bool allowRedirectDowngrade{false};
     };
 
@@ -756,6 +767,7 @@ class CurlHttpRequest {
     bool stoppedByCallback{false};
     bool suppressBody{false};
     bool stripSensitiveHeaders{false};
+    bool isRedirectHop{false};
     bool rawDataHasContentType{false};
     RequestBody::BodyKind bodyKind{RequestBody::BodyKind::None};
     std::vector<std::string> userFramingHeaders;
@@ -939,12 +951,14 @@ struct FollowRedirects {
         if (request.activeTransfer) {
             request.activeTransfer->followRedirects = enable;
             request.activeTransfer->maxRedirects = max;
+            request.activeTransfer->allowCrossOriginRedirect = allowCrossOrigin;
             request.activeTransfer->allowRedirectDowngrade = allowDowngrade;
         }
     }
 
     bool enable{true};
     long max{5};
+    bool allowCrossOrigin{false};
     bool allowDowngrade{false};
 };
 
@@ -1208,7 +1222,12 @@ struct OnSse {
                     (!contentType.has_value() ||
                      RequestDetail::isEventStreamContentType(*contentType));
                 if (!isSse) {
-                    req->responseBody.append(chunk);
+                    const std::size_t maxResp =
+                        req->activeTransfer
+                            ? req->activeTransfer->maxResponseSize
+                            : 0;
+                    RequestDetail::appendResponseChunk(req->responseBody, chunk,
+                                                       maxResp);
                     return StreamControl::Continue;
                 }
                 return p->feed(chunk);
@@ -1340,7 +1359,7 @@ struct OnHeaders {
 
 struct Params {
     void operator()(CurlHttpRequest &request) const {
-        if (params.empty()) {
+        if (request.isRedirectHop || params.empty()) {
             return;
         }
 

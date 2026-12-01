@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.18)
 project(CppRequests C CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
@@ -7,11 +7,19 @@ else()
     set(CPPREQUESTS_IS_TOP_LEVEL OFF)
 endif()
 
-option(ENABLE_TESTS "Enable tests" ${CPPREQUESTS_IS_TOP_LEVEL})
-option(ENABLE_SANITIZERS "Enable sanitizers" ${CPPREQUESTS_IS_TOP_LEVEL})
+option(CPPREQUESTS_BUILD_TESTS "Enable CppRequests tests" ${CPPREQUESTS_IS_TOP_LEVEL})
+option(CPPREQUESTS_ENABLE_SANITIZERS "Enable sanitizers for CppRequests" ${CPPREQUESTS_IS_TOP_LEVEL})
 option(CPPREQUESTS_BUILD_EXAMPLES "Build example executable" ${CPPREQUESTS_IS_TOP_LEVEL})
 option(CPPREQUESTS_ENABLE_POCO "Enable optional POCO backend" ON)
 option(CPPREQUESTS_ENABLE_JSON "Enable optional nlohmann_json support" ON)
+
+# Backward-compatible aliases if legacy cache variables are passed explicitly.
+if(DEFINED ENABLE_TESTS)
+    set(CPPREQUESTS_BUILD_TESTS "${ENABLE_TESTS}")
+endif()
+if(DEFINED ENABLE_SANITIZERS)
+    set(CPPREQUESTS_ENABLE_SANITIZERS "${ENABLE_SANITIZERS}")
+endif()
 
 set(CPPREQUESTS_WARN_FLAGS "")
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -24,7 +32,7 @@ endif()
 
 set(CPPREQUESTS_SAN_COMPILE_FLAGS "")
 set(CPPREQUESTS_SAN_LINK_FLAGS "")
-if(ENABLE_SANITIZERS AND NOT MSVC)
+if(CPPREQUESTS_ENABLE_SANITIZERS AND NOT MSVC)
     set(CPPREQUESTS_SAN_COMPILE_FLAGS
         -fno-omit-frame-pointer -fsanitize=address,undefined -g)
     set(CPPREQUESTS_SAN_LINK_FLAGS
@@ -80,7 +88,7 @@ if(CPPREQUESTS_BUILD_EXAMPLES)
     target_link_options(CppRequests PRIVATE ${CPPREQUESTS_SAN_LINK_FLAGS})
 endif()
 
-if(ENABLE_TESTS)
+if(CPPREQUESTS_BUILD_TESTS)
     include(CTest)
     enable_testing()
     find_package(GTest)

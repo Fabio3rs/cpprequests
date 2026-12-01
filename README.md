@@ -37,8 +37,8 @@ target_link_libraries(my_app PRIVATE cpprequests::cpprequests)
 | --- | --- | --- |
 | `CPPREQUESTS_ENABLE_POCO` | `ON` | Enable optional POCO backend |
 | `CPPREQUESTS_ENABLE_JSON` | `ON` | Enable optional `nlohmann/json` helpers |
-| `ENABLE_TESTS` | `ON` / `OFF` | Build GoogleTest suite |
-| `ENABLE_SANITIZERS` | `ON` / `OFF` | Enable ASan + UBSan on CppRequests targets |
+| `CPPREQUESTS_BUILD_TESTS` | `ON` / `OFF` | Build GoogleTest suite |
+| `CPPREQUESTS_ENABLE_SANITIZERS` | `ON` / `OFF` | Enable ASan + UBSan on CppRequests targets |
 | `CPPREQUESTS_BUILD_EXAMPLES` | `ON` / `OFF` | Build `src/main.cpp` example binary |
 
 ## Backend Capabilities
@@ -176,10 +176,11 @@ client.request("GET", url, WithCurl{[](CURL* h) {
 ### Redirects
 
 Automatic redirects are **disabled by default** (`FollowRedirects{false}`). When enabled via `FollowRedirects{true, maxRedirects}`:
+- Only **same-origin** redirects are allowed by default (`allowCrossOrigin = false`); cross-origin redirects require `FollowRedirects{.enable = true, .allowCrossOrigin = true}`.
 - Non-HTTP/HTTPS protocols are blocked.
 - HTTPS → HTTP downgrades are blocked by default.
-- Cross-origin redirects strip sensitive headers (`Authorization`, `Cookie`, `Proxy-Authorization`, `X-Api-Key`, `Api-Key`, etc.).
-- `301`/`302` (`POST`) and `303` transition to `GET` and drop the request body; cross-origin `307`/`308` with a request body are blocked.
+- Cross-origin redirects strip sensitive headers (`Authorization`, `Cookie`, `Proxy-Authorization`, `X-Api-Key`, `Api-Key`, etc.) and never reapply `Params`.
+- `301`/`302` (`POST`) and `303` transition to `GET` and drop the request body; any cross-origin redirect that would resend a request body (`301`/`302` `PUT`/`PATCH`, `307`, `308`) is blocked.
 
 ### Error Handling & `Retry-After`
 
