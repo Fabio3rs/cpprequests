@@ -22,7 +22,9 @@ CurlHttpRequest::CurlHttpRequest() {
         throw std::runtime_error("Failed to initialize cURL");
     }
     setVerifySsl(true); // Enable SSL verification by default
-    setFollowRedirects(true);
+    setFollowRedirects(false);
+    CurlDetail::checkCurl(curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L),
+                          "CURLOPT_NOSIGNAL");
 }
 
 CurlHttpRequest::~CurlHttpRequest() = default;
@@ -30,14 +32,17 @@ CurlHttpRequest::~CurlHttpRequest() = default;
 CurlHttpRequest::CurlHttpRequest(CurlHttpRequest &&other) noexcept
     : curl(std::move(other.curl)), responseBody(std::move(other.responseBody)),
       responseHeaders(std::move(other.responseHeaders)),
+      rawResponseHeaders(std::move(other.rawResponseHeaders)),
       responseCode(other.responseCode),
       stoppedByCallback(other.stoppedByCallback),
-      defaultHeaders(std::move(other.defaultHeaders)), activeHeaders(nullptr),
-      activeTransfer(nullptr), mime(std::move(other.mime)),
-      currentUrl(std::move(other.currentUrl)), logger(std::move(other.logger)),
-      maxRetries(other.maxRetries), retryDelay(other.retryDelay),
-      followRedirects(other.followRedirects), maxRedirects(other.maxRedirects),
-      verifySsl(other.verifySsl), defaultTimeout(other.defaultTimeout) {
+      defaultHeaders(std::move(other.defaultHeaders)),
+      activeHeaderPairs(nullptr), activeTransfer(nullptr),
+      mime(std::move(other.mime)), currentUrl(std::move(other.currentUrl)),
+      logger(std::move(other.logger)), followRedirects(other.followRedirects),
+      maxRedirects(other.maxRedirects), verifySsl(other.verifySsl),
+      defaultTimeout(other.defaultTimeout),
+      defaultProxy(std::move(other.defaultProxy)),
+      defaultCaInfo(std::move(other.defaultCaInfo)) {
     other.responseCode = 0;
     other.stoppedByCallback = false;
 }
@@ -47,20 +52,21 @@ CurlHttpRequest &CurlHttpRequest::operator=(CurlHttpRequest &&other) noexcept {
         curl = std::move(other.curl);
         responseBody = std::move(other.responseBody);
         responseHeaders = std::move(other.responseHeaders);
+        rawResponseHeaders = std::move(other.rawResponseHeaders);
         responseCode = other.responseCode;
         stoppedByCallback = other.stoppedByCallback;
         defaultHeaders = std::move(other.defaultHeaders);
-        activeHeaders = nullptr;
+        activeHeaderPairs = nullptr;
         activeTransfer = nullptr;
         mime = std::move(other.mime);
         currentUrl = std::move(other.currentUrl);
         logger = std::move(other.logger);
-        maxRetries = other.maxRetries;
-        retryDelay = other.retryDelay;
         followRedirects = other.followRedirects;
         maxRedirects = other.maxRedirects;
         verifySsl = other.verifySsl;
         defaultTimeout = other.defaultTimeout;
+        defaultProxy = std::move(other.defaultProxy);
+        defaultCaInfo = std::move(other.defaultCaInfo);
 
         other.responseCode = 0;
         other.stoppedByCallback = false;
@@ -74,12 +80,28 @@ std::map<std::string, std::string> CurlHttpRequest::getResponseHeaders() const {
 
 CurlHttpRequest &CurlHttpRequest::setHeader(const std::string &key,
                                             const std::string &value) {
-    CurlDetail::validateHeaderPart(key, "header name");
-    CurlDetail::validateHeaderPart(value, "header value");
-    if (activeHeaders) {
-        activeHeaders->setHeader(key, value);
+    RequestDetail::validateHeaderName(key);
+    RequestDetail::validateHeaderValue(value);
+    if (activeHeaderPairs) {
+        if (stripSensitiveHeaders && RequestDetail::isSensitiveHeader(key)) {
+            return *this;
+        }
+        if (RequestDetail::isFramingHeader(key)) {
+            userFramingHeaders.push_back(key);
+        }
+        RequestDetail::setHeaderInList(*activeHeaderPairs, key, value);
     } else {
-        defaultHeaders.emplace_back(key, value);
+        RequestDetail::setHeaderInList(defaultHeaders, key, value);
+    }
+    return *this;
+}
+
+CurlHttpRequest &CurlHttpRequest::setBodyHeader(const std::string &key,
+                                                const std::string &value) {
+    RequestDetail::validateHeaderName(key);
+    RequestDetail::validateHeaderValue(value);
+    if (activeHeaderPairs) {
+        RequestDetail::setHeaderInList(*activeHeaderPairs, key, value);
     }
     return *this;
 }
@@ -98,25 +120,36 @@ CurlHttpRequest &CurlHttpRequest::setTimeout(long timeout) {
 CurlHttpRequest &
 CurlHttpRequest::setTimeout(std::chrono::milliseconds timeout) {
     (void)CurlDetail::toCurlMillis(timeout, "Timeout");
-    if (!activeHeaders) {
+    if (!activeHeaderPairs) {
         defaultTimeout = timeout;
     }
     applyTimeout(timeout);
     return *this;
 }
 
-void CurlHttpRequest::applyFollowRedirects(bool enable, long max) {
+void CurlHttpRequest::applyFollowRedirects(bool /*enable*/, long /*max*/) {
+    // Redirects are handled explicitly in sendRequest() so cross-origin
+    // credential stripping, HTTPS->HTTP downgrade protection, and 301/302/303
+    // vs 307/308 method/body semantics are enforced uniformly.
     CurlDetail::checkCurl(
-        curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, enable ? 1L : 0L),
+        curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 0L),
         "CURLOPT_FOLLOWLOCATION");
-    CurlDetail::checkCurl(curl_easy_setopt(curl.get(), CURLOPT_MAXREDIRS, max),
-                          "CURLOPT_MAXREDIRS");
+    CurlDetail::checkCurl(
+        curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "http,https"),
+        "CURLOPT_PROTOCOLS_STR");
+    CurlDetail::checkCurl(
+        curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, "http,https"),
+        "CURLOPT_REDIR_PROTOCOLS_STR");
 }
 
 CurlHttpRequest &CurlHttpRequest::setFollowRedirects(bool enable, long max) {
-    if (!activeHeaders) {
+    if (!activeHeaderPairs) {
         followRedirects = enable;
         maxRedirects = max;
+    }
+    if (activeTransfer) {
+        activeTransfer->followRedirects = enable;
+        activeTransfer->maxRedirects = max;
     }
     applyFollowRedirects(enable, max);
     return *this;
@@ -132,10 +165,55 @@ void CurlHttpRequest::applyVerifySsl(bool verify) {
 }
 
 CurlHttpRequest &CurlHttpRequest::setVerifySsl(bool verify) {
-    if (!activeHeaders) {
+    if (!activeHeaderPairs) {
         verifySsl = verify;
     }
     applyVerifySsl(verify);
+    return *this;
+}
+
+void CurlHttpRequest::applyProxy(const std::string &proxyUrl) {
+    RequestDetail::validateHeaderValue(proxyUrl);
+    CurlDetail::checkCurl(
+        curl_easy_setopt(curl.get(), CURLOPT_PROXY, proxyUrl.c_str()),
+        "CURLOPT_PROXY");
+}
+
+CurlHttpRequest &
+CurlHttpRequest::setProxy(std::optional<std::string> proxyUrl) {
+    if (proxyUrl.has_value()) {
+        RequestDetail::validateHeaderValue(*proxyUrl);
+    }
+    if (!activeHeaderPairs) {
+        defaultProxy = proxyUrl;
+    }
+    if (proxyUrl.has_value()) {
+        applyProxy(*proxyUrl);
+    }
+    return *this;
+}
+
+void CurlHttpRequest::applyCaInfo(const std::filesystem::path &caPath) {
+    if (caPath.empty()) {
+        throw std::invalid_argument("CaInfo path cannot be empty");
+    }
+    const std::string s = caPath.string();
+    CurlDetail::checkCurl(
+        curl_easy_setopt(curl.get(), CURLOPT_CAINFO, s.c_str()),
+        "CURLOPT_CAINFO");
+}
+
+CurlHttpRequest &
+CurlHttpRequest::setCaInfo(std::optional<std::filesystem::path> caPath) {
+    if (caPath.has_value() && caPath->empty()) {
+        throw std::invalid_argument("CaInfo path cannot be empty");
+    }
+    if (!activeHeaderPairs) {
+        defaultCaInfo = caPath;
+    }
+    if (caPath.has_value()) {
+        applyCaInfo(*caPath);
+    }
     return *this;
 }
 
@@ -155,6 +233,15 @@ size_t CurlHttpRequest::writeCallback(char *buffer, size_t size, size_t nmemb,
                 *ctx->responseCode = static_cast<int>(status);
             }
         }
+        if (ctx->followRedirects && ctx->responseCode &&
+            RequestDetail::isRedirectStatus(*ctx->responseCode)) {
+            return total;
+        }
+        if (ctx->onHeaders && !ctx->onHeadersFired) {
+            ctx->onHeadersFired = true;
+            const int status = ctx->responseCode ? *ctx->responseCode : 0;
+            ctx->onHeaders(status, ctx->responseHeaders);
+        }
         ctx->receivedAnyBytes = true;
         ctx->lastProgressAt = std::chrono::steady_clock::now();
         if (ctx->onData) {
@@ -164,6 +251,11 @@ size_t CurlHttpRequest::writeCallback(char *buffer, size_t size, size_t nmemb,
                 return 0;
             }
             return total;
+        }
+        if (ctx->maxResponseSize > 0 &&
+            ctx->responseBody.size() + total > ctx->maxResponseSize) {
+            throw std::runtime_error(
+                "Response body exceeded MaxResponseSize limit");
         }
         ctx->responseBody.append(buffer, total);
         return total;
@@ -176,12 +268,12 @@ size_t CurlHttpRequest::writeCallback(char *buffer, size_t size, size_t nmemb,
 size_t CurlHttpRequest::headerCallback(char *buffer, size_t size, size_t nmemb,
                                        void *userdata) {
     try {
-        auto *headers =
-            static_cast<std::map<std::string, std::string> *>(userdata);
+        auto *ctx = static_cast<CurlHttpRequest::TransferContext *>(userdata);
         const size_t total = size * nmemb;
         std::string line(buffer, total);
         if (line.rfind("HTTP/", 0) == 0) {
-            headers->clear();
+            ctx->responseHeaders.clear();
+            ctx->rawResponseHeaders.clear();
             return total;
         }
         size_t pos = line.find(':');
@@ -200,7 +292,9 @@ size_t CurlHttpRequest::headerCallback(char *buffer, size_t size, size_t nmemb,
             trim(key);
             trim(value);
             if (!key.empty()) {
-                (*headers)[key] = value;
+                ctx->responseHeaders[key] = value;
+                ctx->rawResponseHeaders.emplace_back(std::move(key),
+                                                     std::move(value));
             }
         }
         return total;
@@ -210,15 +304,19 @@ size_t CurlHttpRequest::headerCallback(char *buffer, size_t size, size_t nmemb,
 }
 
 int CurlHttpRequest::xferInfoCallback(void *clientp, curl_off_t /*dltotal*/,
-                                      curl_off_t /*dlnow*/,
-                                      curl_off_t /*ultotal*/,
-                                      curl_off_t /*ulnow*/) {
+                                      curl_off_t dlnow, curl_off_t /*ultotal*/,
+                                      curl_off_t ulnow) {
     auto *ctx = static_cast<CurlHttpRequest::TransferContext *>(clientp);
     if (!ctx) {
         return 0;
     }
     if (ctx->stopToken.stop_requested()) {
         return 1;
+    }
+    if (dlnow != ctx->lastDlNow || ulnow != ctx->lastUlNow) {
+        ctx->lastDlNow = dlnow;
+        ctx->lastUlNow = ulnow;
+        ctx->lastProgressAt = std::chrono::steady_clock::now();
     }
     if (ctx->idleTimeout.has_value() && ctx->idleTimeout->count() > 0) {
         const auto elapsed =

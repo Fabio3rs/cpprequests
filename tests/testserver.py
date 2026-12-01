@@ -82,7 +82,7 @@ def post_route():
     return jsonify(response_data), 200
 
 
-@app.route('/multipart_inspect', methods=['POST'])
+@app.route('/multipart_inspect', methods=['POST', 'PUT', 'PATCH'])
 def multipart_inspect_route():
     import hashlib
     from email.parser import BytesParser
@@ -146,6 +146,82 @@ def delete_route():
         'message': 'DELETE request received'
     }
     return jsonify(response_data), 200
+
+
+@app.route('/multi_cookie', methods=['GET'])
+def multi_cookie_route():
+    resp = jsonify({'ok': True})
+    resp.headers.add('Set-Cookie', 'a=1; Path=/')
+    resp.headers.add('Set-Cookie', 'b=2; HttpOnly')
+    return resp, 200
+
+
+@app.route('/redirect_to', methods=['GET', 'POST'])
+def redirect_to_route():
+    code = int(request.args.get('code', 302))
+    target = request.args.get('target', '/get')
+    resp = Response('redirecting', status=code)
+    resp.headers['Location'] = target
+    return resp
+
+
+@app.route('/echo_headers', methods=['GET', 'POST'])
+def echo_headers_route():
+    return jsonify({
+        'method': request.method,
+        'headers': dict(request.headers),
+        'body': request.get_data(as_text=True),
+    }), 200
+
+
+@app.route('/rate_limit', methods=['GET'])
+def rate_limit_route():
+    resp = jsonify({'error': 'rate_limited'})
+    resp.headers['Retry-After'] = '5'
+    return resp, 429
+
+
+@app.route('/v1/embeddings', methods=['POST'])
+def openai_embeddings_route():
+    auth = request.headers.get('Authorization', '')
+    if auth != 'Bearer sk-test-key':
+        return jsonify({'error': {'message': 'Unauthorized'}}), 401
+    payload = request.get_json()
+    return jsonify({
+        'object': 'list',
+        'model': payload.get('model', ''),
+        'data': [{'object': 'embedding', 'index': 0, 'embedding': [0.1, 0.2]}],
+    }), 200
+
+
+@app.route('/v1/chat/completions', methods=['POST'])
+def openai_chat_route():
+    payload = request.get_json()
+    if payload.get('stream'):
+        def generate():
+            yield 'data: {"id":"1","choices":[{"delta":{"content":"Olá"}}]}\n\n'
+            yield 'data: {"id":"1","choices":[{"delta":{"content":" mundo"}}]}\n\n'
+            yield 'data: [DONE]\n\n'
+        return Response(generate(), mimetype='text/event-stream')
+    return jsonify({'id': '1', 'choices': [{'message': {'content': 'Olá mundo'}}]}), 200
+
+
+@app.route('/v1/files', methods=['POST'])
+def openai_files_route():
+    purpose = request.form.get('purpose', '')
+    uploaded = request.files.get('file')
+    data = uploaded.read() if uploaded else b''
+    if request.args.get('stream') == '1':
+        def generate():
+            yield f'data: {{"purpose":"{purpose}","bytes":{len(data)}}}\n\n'
+            yield 'data: [DONE]\n\n'
+        return Response(generate(), mimetype='text/event-stream')
+    return jsonify({
+        'id': 'file-123',
+        'purpose': purpose,
+        'filename': uploaded.filename if uploaded else '',
+        'bytes': len(data),
+    }), 200
 
 if __name__ == '__main__':
     app.run(debug=True)

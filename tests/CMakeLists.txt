@@ -1,8 +1,19 @@
-file(GLOB_RECURSE TEST_SOURCES "*.cpp")
+set(CPPREQUESTS_TEST_SOURCES
+    test.cpp
+    test_CurlHttpRequest.cpp
+    test_stabilization.cpp
+)
 
-add_executable(CppRequests_tests ${TEST_SOURCES})
-target_compile_definitions(CppRequests_tests PRIVATE -DCURSOURCEDIR="${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(CppRequests_tests CppRequests_lib GTest::GTest GTest::Main)
+if(CPPREQUESTS_HAS_POCO)
+    list(APPEND CPPREQUESTS_TEST_SOURCES test_PocoHttpRequest.cpp)
+endif()
+
+add_executable(CppRequests_tests ${CPPREQUESTS_TEST_SOURCES})
+target_compile_definitions(CppRequests_tests PRIVATE CURSOURCEDIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(CppRequests_tests PRIVATE CppRequests_lib GTest::GTest GTest::Main)
+target_compile_options(CppRequests_tests PRIVATE ${CPPREQUESTS_WARN_FLAGS} ${CPPREQUESTS_SAN_COMPILE_FLAGS})
+target_link_options(CppRequests_tests PRIVATE ${CPPREQUESTS_SAN_LINK_FLAGS})
+
 gtest_discover_tests(CppRequests_tests
     DISCOVERY_MODE PRE_TEST
 )

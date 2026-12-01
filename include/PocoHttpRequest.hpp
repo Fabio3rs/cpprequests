@@ -84,8 +84,10 @@ class PocoHttpRequest {
         resp.status = responseCode;
         resp.text = responseBody;
         resp.stoppedByCallback = stoppedByCallback;
+        resp.partial = stoppedByCallback;
         for (const auto &header : response) {
-            resp.headers.emplace(header.first, header.second);
+            resp.headers[header.first] = header.second;
+            resp.rawHeaders.emplace_back(header.first, header.second);
         }
         return resp;
     }
@@ -100,9 +102,27 @@ class PocoHttpRequest {
 
     PocoHttpRequest &setHeader(const std::string &key,
                                const std::string &value) {
+        RequestDetail::validateHeaderName(key);
+        RequestDetail::validateHeaderValue(value);
         if (!inRequest) {
-            defaultHeaders.emplace(key, value);
+            RequestDetail::setHeaderInList(defaultHeaders, key, value);
+        } else {
+            if (stripSensitiveHeaders &&
+                RequestDetail::isSensitiveHeader(key)) {
+                return *this;
+            }
+            if (RequestDetail::isFramingHeader(key)) {
+                userFramingHeaders.push_back(key);
+            }
         }
+        httpRequest.set(key, value);
+        return *this;
+    }
+
+    PocoHttpRequest &setBodyHeader(const std::string &key,
+                                   const std::string &value) {
+        RequestDetail::validateHeaderName(key);
+        RequestDetail::validateHeaderValue(value);
         httpRequest.set(key, value);
         return *this;
     }
@@ -141,8 +161,12 @@ class PocoHttpRequest {
     }
 
     PocoHttpRequest &setFollowRedirects(bool enable, int max = 5) {
-        followRedirects = enable;
-        maxRedirects = max;
+        if (!inRequest) {
+            followRedirects = enable;
+            maxRedirects = max;
+        }
+        requestFollowRedirects = enable;
+        requestMaxRedirects = max;
         return *this;
     }
 
@@ -152,6 +176,11 @@ class PocoHttpRequest {
         std::string currentUrl = url;
         std::string currentMethod = method;
         int redirectsRemaining = maxRedirects;
+        bool redirectSuppressBody = false;
+        bool redirectStripSensitive = false;
+        bool allowRedirectDowngrade = false;
+        bool effectiveFollowRedirects = followRedirects;
+        bool firstHop = true;
         responseCode = 0;
 
         while (true) {
@@ -161,6 +190,14 @@ class PocoHttpRequest {
             httpRequest = Poco::Net::HTTPRequest{};
             userFramingHeaders.clear();
             for (const auto &header : defaultHeaders) {
+                if (redirectStripSensitive &&
+                    RequestDetail::isSensitiveHeader(header.first)) {
+                    continue;
+                }
+                if (redirectSuppressBody &&
+                    RequestDetail::isFramingHeader(header.first)) {
+                    continue;
+                }
                 httpRequest.set(header.first, header.second);
                 if (RequestDetail::isFramingHeader(header.first)) {
                     userFramingHeaders.push_back(header.first);
@@ -201,27 +238,52 @@ class PocoHttpRequest {
                 explicit RequestScope(PocoHttpRequest &s) : self(s) {
                     self.inRequest = true;
                     self.activeOnData = nullptr;
+                    self.activeOnHeaders = nullptr;
+                    self.activeMaxResponseSize = 0;
                     self.activeMultipart.reset();
                     self.bodyKind = RequestBody::BodyKind::None;
                     self.requestTimeout.reset();
                     self.requestConnectTimeout.reset();
+                    self.requestFollowRedirects.reset();
+                    self.requestMaxRedirects.reset();
+                    self.requestAllowDowngrade.reset();
+                    self.requestProxy.reset();
                 }
                 ~RequestScope() {
                     self.inRequest = false;
                     self.activeOnData = nullptr;
+                    self.activeOnHeaders = nullptr;
+                    self.activeMaxResponseSize = 0;
                     self.activeMultipart.reset();
                     self.bodyKind = RequestBody::BodyKind::None;
                     self.userFramingHeaders.clear();
+                    self.rawDataHasContentType = false;
+                    self.suppressBody = false;
+                    self.stripSensitiveHeaders = false;
                     self.requestTimeout.reset();
                     self.requestConnectTimeout.reset();
+                    self.requestFollowRedirects.reset();
+                    self.requestMaxRedirects.reset();
+                    self.requestAllowDowngrade.reset();
+                    self.requestProxy.reset();
                 }
             } scope{*this};
 
             stoppedByCallback = false;
+            suppressBody = redirectSuppressBody;
+            stripSensitiveHeaders = redirectStripSensitive;
 
             (args(*this), ...);
 
-            RequestDetail::validateFramingHeaders(bodyKind, userFramingHeaders);
+            RequestDetail::validateFramingHeaders(bodyKind, userFramingHeaders,
+                                                  rawDataHasContentType);
+            effectiveFollowRedirects =
+                requestFollowRedirects.value_or(followRedirects);
+            allowRedirectDowngrade = requestAllowDowngrade.value_or(false);
+            if (firstHop) {
+                redirectsRemaining = requestMaxRedirects.value_or(maxRedirects);
+                firstHop = false;
+            }
 
             if (activeMultipart) {
                 bool isPatchWithBody = false;
@@ -241,10 +303,44 @@ class PocoHttpRequest {
                 defaultConnectTimeout.value_or(sendRecvTimeout));
             session->setTimeout(connTimeout, sendRecvTimeout, sendRecvTimeout);
 
+            const auto effectiveProxy =
+                requestProxy.has_value() ? requestProxy : defaultProxy;
+            if (effectiveProxy.has_value()) {
+                if (effectiveProxy->empty()) {
+                    if (!session->getProxyHost().empty()) {
+                        session->setProxy("", 0);
+                    }
+                } else {
+                    const auto proxyOrigin =
+                        RequestDetail::parseOrigin(*effectiveProxy);
+                    if (proxyOrigin.scheme != "http") {
+                        throw std::invalid_argument(
+                            "Poco backend only supports http:// proxies");
+                    }
+                    if (session->getProxyHost() != proxyOrigin.host ||
+                        session->getProxyPort() !=
+                            static_cast<Poco::UInt16>(proxyOrigin.port)) {
+                        session->setProxy(
+                            proxyOrigin.host,
+                            static_cast<Poco::UInt16>(proxyOrigin.port));
+                    }
+                }
+            } else if (!session->getProxyHost().empty()) {
+                session->setProxy("", 0);
+            }
+
             try {
                 std::ostream &os = session->sendRequest(httpRequest);
 
-                (args(*this, os), ...);
+                (
+                    [&](auto &&arg) {
+                        if constexpr (std::invocable<decltype(arg),
+                                                     PocoHttpRequest &,
+                                                     std::ostream &>) {
+                            arg(*this, os);
+                        }
+                    }(args),
+                    ...);
 
                 response.clear();
                 std::istream &is = session->receiveResponse(response);
@@ -252,9 +348,18 @@ class PocoHttpRequest {
                 responseCode = response.getStatus();
 
                 const bool willRedirect =
-                    followRedirects && responseCode >= 300 &&
-                    responseCode < 400 && response.has("Location") &&
-                    currentMethod == "GET" && redirectsRemaining > 0;
+                    effectiveFollowRedirects &&
+                    RequestDetail::isRedirectStatus(responseCode) &&
+                    response.has("Location") &&
+                    !response.get("Location").empty();
+
+                if (!willRedirect && activeOnHeaders) {
+                    std::map<std::string, std::string> hdrMap;
+                    for (const auto &header : response) {
+                        hdrMap[header.first] = header.second;
+                    }
+                    activeOnHeaders(responseCode, hdrMap);
+                }
 
                 if (activeOnData && !willRedirect) {
                     std::array<char, 8192> buf{};
@@ -292,10 +397,24 @@ class PocoHttpRequest {
                             break;
                         }
                     }
-                } else {
+                } else if (willRedirect || activeMaxResponseSize == 0) {
                     Poco::StreamCopier::copyToString(is, responseBody);
                     if (willRedirect) {
                         responseBody.clear();
+                    }
+                } else {
+                    std::array<char, 8192> buf{};
+                    while (is.read(buf.data(),
+                                   static_cast<std::streamsize>(buf.size())) ||
+                           is.gcount() > 0) {
+                        const auto count =
+                            static_cast<std::size_t>(is.gcount());
+                        if (responseBody.size() + count >
+                            activeMaxResponseSize) {
+                            throw std::runtime_error(
+                                "Response body exceeded MaxResponseSize limit");
+                        }
+                        responseBody.append(buf.data(), count);
                     }
                 }
             } catch (const Poco::Exception &ex) {
@@ -309,18 +428,42 @@ class PocoHttpRequest {
                 throw;
             }
 
-            const bool isRedirect = responseCode >= 300 && responseCode < 400 &&
-                                    response.has("Location");
+            const bool isRedirect =
+                RequestDetail::isRedirectStatus(responseCode) &&
+                response.has("Location") && !response.get("Location").empty();
 
-            if (followRedirects && isRedirect && currentMethod == "GET" &&
-                redirectsRemaining-- > 0) {
-                Poco::URI location(response.get("Location"));
-                if (location.isRelative()) {
-                    uri.resolve(location);
-                    currentUrl = uri.toString();
-                } else {
-                    currentUrl = location.toString();
+            if (effectiveFollowRedirects && isRedirect) {
+                if (redirectsRemaining-- <= 0) {
+                    throw std::runtime_error(
+                        "Poco HTTP error: Maximum redirect limit exceeded");
                 }
+                const std::string nextUrl = RequestDetail::resolveRedirectUrl(
+                    currentUrl, response.get("Location"));
+                const auto fromOrigin = RequestDetail::parseOrigin(currentUrl);
+                const auto toOrigin = RequestDetail::parseOrigin(nextUrl);
+                if (!allowRedirectDowngrade && fromOrigin.scheme == "https" &&
+                    toOrigin.scheme == "http") {
+                    throw std::runtime_error(
+                        "Redirect downgrade from HTTPS to HTTP blocked");
+                }
+                const bool crossedOrigin = !(fromOrigin == toOrigin);
+                if (crossedOrigin) {
+                    redirectStripSensitive = true;
+                }
+                const bool hadBody = (bodyKind != RequestBody::BodyKind::None);
+                if (responseCode == 303 ||
+                    ((responseCode == 301 || responseCode == 302) &&
+                     currentMethod == "POST")) {
+                    if (currentMethod != "HEAD") {
+                        currentMethod = "GET";
+                    }
+                    redirectSuppressBody = true;
+                } else if ((responseCode == 307 || responseCode == 308) &&
+                           crossedOrigin && hadBody) {
+                    throw std::runtime_error(
+                        "Cross-origin redirect with request body blocked");
+                }
+                currentUrl = nextUrl;
                 continue;
             }
 
@@ -429,12 +572,17 @@ class PocoHttpRequest {
     Poco::Net::HTTPRequest httpRequest;
     Poco::Net::HTTPResponse response;
     std::string responseBody;
-    std::multimap<std::string, std::string> defaultHeaders;
+    std::vector<std::pair<std::string, std::string>> defaultHeaders;
     Poco::Timespan timeout{60, 0};
     Poco::Timespan defaultTimeout{60, 0};
     std::optional<Poco::Timespan> defaultConnectTimeout;
     std::optional<Poco::Timespan> requestTimeout;
     std::optional<Poco::Timespan> requestConnectTimeout;
+    std::optional<bool> requestFollowRedirects;
+    std::optional<int> requestMaxRedirects;
+    std::optional<bool> requestAllowDowngrade;
+    std::optional<std::string> defaultProxy;
+    std::optional<std::string> requestProxy;
     void claimBody(RequestBody::BodyKind kind) {
         if (bodyKind != RequestBody::BodyKind::None) {
             throw std::logic_error("Multiple HTTP body modifiers");
@@ -445,13 +593,19 @@ class PocoHttpRequest {
     bool hasDefaultTimeout = false;
     bool inRequest = false;
     bool stoppedByCallback = false;
+    bool suppressBody = false;
+    bool stripSensitiveHeaders = false;
+    bool rawDataHasContentType = false;
     RequestBody::BodyKind bodyKind{RequestBody::BodyKind::None};
     std::vector<std::string> userFramingHeaders;
     std::unique_ptr<Poco::Net::HTMLForm> activeMultipart;
     std::function<StreamControl(std::string_view)> activeOnData;
+    std::function<void(int, const std::map<std::string, std::string> &)>
+        activeOnHeaders;
+    std::size_t activeMaxResponseSize = 0;
 
     int responseCode = 0;
-    bool followRedirects = true;
+    bool followRedirects = false;
     int maxRedirects = 5;
 };
 
@@ -461,6 +615,7 @@ using RequestBody::Field;
 using RequestBody::Fields;
 using RequestBody::File;
 using RequestBody::Files;
+using RequestBody::Memory;
 
 struct ResponsePocoJson {
     auto operator()(PocoHttpRequest & /*ununsed*/, std::istream &is,
@@ -515,12 +670,18 @@ struct ResponseJson {
 
 struct Json {
     void operator()(PocoHttpRequest &request) const {
+        if (request.suppressBody) {
+            return;
+        }
         request.claimBody(RequestBody::BodyKind::Json);
-        request.setHeader("Content-Type", "application/json");
-        request.setHeader("Content-Length", std::to_string(body.size()));
+        request.setBodyHeader("Content-Type", "application/json");
+        request.setBodyHeader("Content-Length", std::to_string(body.size()));
     }
 
-    void operator()(PocoHttpRequest & /*ununsed*/, std::ostream &os) const {
+    void operator()(PocoHttpRequest &request, std::ostream &os) const {
+        if (request.suppressBody) {
+            return;
+        }
         os.write(body.data(), static_cast<std::streamsize>(body.size()));
     }
 
@@ -548,76 +709,56 @@ struct Json {
     std::string body;
 };
 
-template <class ContiguousContainer = std::vector<uint8_t>> struct RawData {
-    RawData() = default;
-    RawData(const ContiguousContainer &body,
-            const std::string &contentType = "")
-        : body(body), contentType(contentType) {}
-    RawData(ContiguousContainer &&body, std::string contentType = "")
-        : body(std::move(body)), contentType(std::move(contentType)) {}
-
-    template <class T, std::size_t N>
-        requires(!std::convertible_to<const T (&)[N], ContiguousContainer>)
-    RawData(const T (&arr)[N], std::string contentType = "")
-        // Exclude the trailing null terminator '\0' from C string literals so
-        // it is not sent as part of the HTTP request body.
-        : body(std::begin(arr),
-               std::end(arr) - (std::is_same_v<std::remove_cv_t<T>, char> &&
-                                        N > 0 && arr[N - 1] == '\0'
-                                    ? 1
-                                    : 0)),
-          contentType(std::move(contentType)) {}
-
-    template <class T, std::size_t Extent>
-        requires(!std::convertible_to<std::span<T, Extent>,
-                                      ContiguousContainer>)
-    RawData(std::span<T, Extent> span, std::string contentType = "")
-        : body(std::begin(span), std::end(span)),
-          contentType(std::move(contentType)) {}
-
-    template <class T, std::size_t N>
-        requires(!std::convertible_to<const std::array<T, N> &,
-                                      ContiguousContainer>)
-    RawData(const std::array<T, N> &arr, std::string contentType = "")
-        : body(std::begin(arr), std::end(arr)),
-          contentType(std::move(contentType)) {}
-
-    RawData(const RawData &) = default;
-    RawData(RawData &&) = default;
-    RawData &operator=(const RawData &) = default;
-    RawData &operator=(RawData &&) = default;
+template <class ContiguousContainer = std::vector<uint8_t>>
+    requires std::ranges::contiguous_range<ContiguousContainer> &&
+             RequestBody::ByteLike<
+                 std::ranges::range_value_t<ContiguousContainer>>
+struct RawData : RequestDetail::RawDataBase<ContiguousContainer> {
+    using Base = RequestDetail::RawDataBase<ContiguousContainer>;
+    using Base::Base;
 
     void operator()(PocoHttpRequest &request) const {
+        if (request.suppressBody) {
+            return;
+        }
         request.claimBody(RequestBody::BodyKind::RawData);
-        const auto byteSize =
-            body.size() * sizeof(typename ContiguousContainer::value_type);
-        request.setHeader("Content-Length", std::to_string(byteSize));
+        const auto byteSize = this->template checkedByteSize<std::streamsize>();
+        request.setBodyHeader("Content-Length", std::to_string(byteSize));
 
-        if (!contentType.empty()) {
-            request.setHeader("Content-Type", contentType);
+        if (!this->contentType.empty()) {
+            request.rawDataHasContentType = true;
+            request.setBodyHeader("Content-Type", this->contentType);
         }
     }
 
-    void operator()(PocoHttpRequest & /*ununsed*/, std::ostream &os) const {
-        const auto byteSize =
-            body.size() * sizeof(typename ContiguousContainer::value_type);
-        os.write(reinterpret_cast<const char *>(body.data()),
-                 static_cast<std::streamsize>(byteSize));
+    void operator()(PocoHttpRequest &request, std::ostream &os) const {
+        if (request.suppressBody || this->body.empty()) {
+            return;
+        }
+        const auto byteSize = this->template checkedByteSize<std::streamsize>();
+        os.write(reinterpret_cast<const char *>(this->body.data()), byteSize);
     }
-
-    ContiguousContainer body;
-    std::string contentType;
 };
+
+template <class ContiguousContainer>
+    requires std::ranges::contiguous_range<ContiguousContainer> &&
+             RequestBody::ByteLike<
+                 std::ranges::range_value_t<ContiguousContainer>>
+RawData(ContiguousContainer, std::string = "") -> RawData<ContiguousContainer>;
 
 template <std::size_t N>
 RawData(const char (&)[N], std::string = "") -> RawData<std::string>;
 
-template <class T, std::size_t N>
+template <RequestBody::ByteLike T, std::size_t N>
 RawData(const T (&)[N], std::string = "") -> RawData<std::vector<T>>;
 
-template <class T, std::size_t Extent>
+template <RequestBody::ByteLike T, std::size_t Extent>
 RawData(std::span<T, Extent>, std::string = "")
     -> RawData<std::vector<std::remove_cv_t<T>>>;
+
+template <RequestBody::ByteLike T, std::size_t N>
+RawData(const std::array<T, N> &, std::string = "")
+    -> RawData<std::array<T, N>>;
 
 struct Form {
     Form() = default;
@@ -635,12 +776,19 @@ struct Form {
     }
 
     void operator()(PocoHttpRequest &request) const {
+        if (request.suppressBody) {
+            return;
+        }
         request.claimBody(RequestBody::BodyKind::Form);
-        request.setHeader("Content-Type", "application/x-www-form-urlencoded");
-        request.setHeader("Content-Length", std::to_string(body.size()));
+        request.setBodyHeader("Content-Type",
+                              "application/x-www-form-urlencoded");
+        request.setBodyHeader("Content-Length", std::to_string(body.size()));
     }
 
-    void operator()(PocoHttpRequest & /*unused*/, std::ostream &os) const {
+    void operator()(PocoHttpRequest &request, std::ostream &os) const {
+        if (request.suppressBody) {
+            return;
+        }
         os.write(body.data(), static_cast<std::streamsize>(body.size()));
     }
 
@@ -676,9 +824,8 @@ struct PocoMultipartSink {
                                                  "multipart field name");
         RequestDetail::validateMultipartMetadata(file.filename,
                                                  "multipart filename", true);
-        RequestDetail::validateMultipartMetadata(file.contentType,
-                                                 "multipart content type",
-                                                 true);
+        RequestDetail::validateMultipartMetadata(
+            file.contentType, "multipart content type", true);
         const std::string effectiveFilename =
             file.filename.empty() ? file.path.filename().string()
                                   : file.filename;
@@ -688,9 +835,9 @@ struct PocoMultipartSink {
         const std::string pathStr = file.path.string();
         std::unique_ptr<Poco::Net::PartSource> source;
         if (!file.filename.empty()) {
-            const std::string effectiveType =
-                file.contentType.empty() ? "application/octet-stream"
-                                         : file.contentType;
+            const std::string effectiveType = file.contentType.empty()
+                                                  ? "application/octet-stream"
+                                                  : file.contentType;
             source = std::make_unique<Poco::Net::FilePartSource>(
                 pathStr, file.filename, effectiveType);
         } else if (!file.contentType.empty()) {
@@ -701,6 +848,33 @@ struct PocoMultipartSink {
         }
         addPart(file.name, std::move(source));
     }
+
+    void addMemory(const Memory &mem) {
+        RequestDetail::validateMultipartMetadata(mem.name,
+                                                 "multipart field name");
+        RequestDetail::validateMultipartMetadata(mem.filename,
+                                                 "multipart filename", true);
+        RequestDetail::validateMultipartMetadata(
+            mem.contentType, "multipart content type", true);
+
+        std::string payload(reinterpret_cast<const char *>(mem.data.data()),
+                            mem.data.size());
+        std::unique_ptr<Poco::Net::PartSource> source;
+        if (!mem.filename.empty()) {
+            const std::string effectiveType = mem.contentType.empty()
+                                                  ? "application/octet-stream"
+                                                  : mem.contentType;
+            source = std::make_unique<Poco::Net::StringPartSource>(
+                payload, effectiveType, mem.filename);
+        } else if (!mem.contentType.empty()) {
+            source = std::make_unique<Poco::Net::StringPartSource>(
+                payload, mem.contentType);
+        } else {
+            source = std::make_unique<Poco::Net::StringPartSource>(
+                payload, "text/plain");
+        }
+        addPart(mem.name, std::move(source));
+    }
 };
 
 template <class... Parts>
@@ -708,6 +882,10 @@ struct Multipart : RequestDetail::MultipartBase<Parts...> {
     using RequestDetail::MultipartBase<Parts...>::MultipartBase;
 
     void operator()(PocoHttpRequest &request) const {
+        if (request.suppressBody) {
+            return;
+        }
+        RequestDetail::validateMultipartMethod(request.httpRequest.getMethod());
         request.claimBody(RequestBody::BodyKind::Multipart);
         request.activeMultipart =
             std::make_unique<Poco::Net::HTMLForm>("multipart/form-data");
@@ -716,7 +894,7 @@ struct Multipart : RequestDetail::MultipartBase<Parts...> {
     }
 
     void operator()(PocoHttpRequest &request, std::ostream &os) const {
-        if (request.activeMultipart) {
+        if (!request.suppressBody && request.activeMultipart) {
             request.activeMultipart->write(os);
         }
     }
@@ -728,9 +906,6 @@ Multipart(Parts...) -> Multipart<std::decay_t<Parts>...>;
 struct Headers {
     void operator()(PocoHttpRequest &request) const {
         for (const auto &header : headers) {
-            if (RequestDetail::isFramingHeader(header.first)) {
-                request.userFramingHeaders.push_back(header.first);
-            }
             request.setHeader(header.first, header.second);
         }
     }
@@ -739,6 +914,54 @@ struct Headers {
                     std::ostream & /*ununsed*/) const {}
 
     std::multimap<std::string, std::string> headers;
+};
+
+struct FollowRedirects {
+    void operator()(PocoHttpRequest &request) const {
+        request.requestFollowRedirects = enable;
+        request.requestMaxRedirects = max;
+        request.requestAllowDowngrade = allowDowngrade;
+    }
+
+    void operator()(PocoHttpRequest & /*unused*/,
+                    std::ostream & /*unused*/) const {}
+
+    bool enable{true};
+    int max{5};
+    bool allowDowngrade{false};
+};
+
+struct Proxy {
+    Proxy() = default;
+    explicit Proxy(std::string url) : url(std::move(url)) {}
+    void operator()(PocoHttpRequest &request) const {
+        RequestDetail::validateHeaderValue(url);
+        request.requestProxy = url;
+    }
+
+    std::string url;
+};
+
+struct MaxResponseSize {
+    explicit MaxResponseSize(std::size_t bytes) : maxBytes(bytes) {}
+    void operator()(PocoHttpRequest &request) const {
+        request.activeMaxResponseSize = maxBytes;
+    }
+
+    std::size_t maxBytes{0};
+};
+
+struct OnHeaders {
+    template <class Fn>
+        requires std::invocable<Fn &, int,
+                                const std::map<std::string, std::string> &>
+    explicit OnHeaders(Fn fn) : callback(std::move(fn)) {}
+    void operator()(PocoHttpRequest &request) const {
+        request.activeOnHeaders = callback;
+    }
+
+    std::function<void(int, const std::map<std::string, std::string> &)>
+        callback;
 };
 
 struct Timeout {

@@ -38,15 +38,69 @@
 #include "SseParser.hpp"
 #include <curl/curl.h>
 
+inline TransportErrorCategory classifyCurlCode(CURLcode code) noexcept {
+    switch (code) {
+    case CURLE_OK:
+        return TransportErrorCategory::None;
+    case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_COULDNT_RESOLVE_PROXY:
+        return TransportErrorCategory::Dns;
+    case CURLE_COULDNT_CONNECT:
+    case CURLE_INTERFACE_FAILED:
+        return TransportErrorCategory::Connection;
+    case CURLE_OPERATION_TIMEDOUT:
+        return TransportErrorCategory::Timeout;
+    case CURLE_ABORTED_BY_CALLBACK:
+        return TransportErrorCategory::Cancelled;
+    case CURLE_PEER_FAILED_VERIFICATION:
+    case CURLE_SSL_CONNECT_ERROR:
+    case CURLE_SSL_CERTPROBLEM:
+    case CURLE_SSL_CIPHER:
+    case CURLE_SSL_CACERT_BADFILE:
+    case CURLE_SSL_ISSUER_ERROR:
+        return TransportErrorCategory::Tls;
+    case CURLE_WRITE_ERROR:
+    case CURLE_READ_ERROR:
+    case CURLE_SEND_ERROR:
+    case CURLE_RECV_ERROR:
+    case CURLE_PARTIAL_FILE:
+        return TransportErrorCategory::ReadWrite;
+    case CURLE_TOO_MANY_REDIRECTS:
+    case CURLE_UNSUPPORTED_PROTOCOL:
+    case CURLE_URL_MALFORMAT:
+    case CURLE_HTTP_RETURNED_ERROR:
+        return TransportErrorCategory::Protocol;
+    default:
+        return TransportErrorCategory::Unknown;
+    }
+}
+
 class CurlError : public std::runtime_error {
   public:
-    CurlError(CURLcode code, const std::string &message)
-        : std::runtime_error(message), code_(code) {}
+    CurlError(CURLcode code, const std::string &message, int httpStatus = 0,
+              std::map<std::string, std::string> headers = {},
+              std::string errorBody = {}, bool partialTransfer = false)
+        : std::runtime_error(message), code_(code),
+          category_(classifyCurlCode(code)), httpStatus_(httpStatus),
+          headers_(std::move(headers)), errorBody_(std::move(errorBody)),
+          partialTransfer_(partialTransfer) {}
 
     CURLcode code() const noexcept { return code_; }
+    TransportErrorCategory category() const noexcept { return category_; }
+    int httpStatus() const noexcept { return httpStatus_; }
+    const std::map<std::string, std::string> &headers() const noexcept {
+        return headers_;
+    }
+    const std::string &errorBody() const noexcept { return errorBody_; }
+    bool partialTransfer() const noexcept { return partialTransfer_; }
 
   private:
     CURLcode code_;
+    TransportErrorCategory category_;
+    int httpStatus_{0};
+    std::map<std::string, std::string> headers_;
+    std::string errorBody_;
+    bool partialTransfer_{false};
 };
 
 namespace CurlDetail {
@@ -180,12 +234,6 @@ class CurlHttpRequest {
             return *this;
         }
 
-        Builder &withRetries(int maxRetries, long retryDelay) {
-            this->maxRetries = maxRetries;
-            this->retryDelay = retryDelay;
-            return *this;
-        }
-
         CurlHttpRequest build() {
             CurlHttpRequest request;
             request.setHeaders(headers);
@@ -194,10 +242,6 @@ class CurlHttpRequest {
             request.setVerifySsl(verifySsl);
             if (logger)
                 request.setLogger(std::move(logger));
-            if (maxRetries) {
-                request.setMaxRetries(*maxRetries);
-                request.setRetryDelay(*retryDelay);
-            }
             return request;
         }
 
@@ -206,8 +250,6 @@ class CurlHttpRequest {
         std::optional<std::chrono::milliseconds> timeout;
         bool verifySsl = true;
         std::function<void(const std::string &)> logger;
-        std::optional<int> maxRetries;
-        std::optional<long> retryDelay;
     };
 
     // Static builder creation method
@@ -271,7 +313,9 @@ class CurlHttpRequest {
         resp.status = responseCode;
         resp.text = responseBody;
         resp.headers = responseHeaders;
+        resp.rawHeaders = rawResponseHeaders;
         resp.stoppedByCallback = stoppedByCallback;
+        resp.partial = stoppedByCallback;
         return resp;
     }
 
@@ -286,52 +330,62 @@ class CurlHttpRequest {
 
     CurlHttpRequest &setHeader(const std::string &key,
                                const std::string &value);
+    CurlHttpRequest &setBodyHeader(const std::string &key,
+                                   const std::string &value);
     CurlHttpRequest &setTimeout(long timeout); // Timeout in seconds
     CurlHttpRequest &setTimeout(std::chrono::milliseconds timeout);
     CurlHttpRequest &setFollowRedirects(bool enable, long max = 5);
 
-    void setCurlOption(CURLoption option, long value) {
+    template <class T> void setCurlOption(CURLoption option, T value) {
         CurlDetail::checkCurl(curl_easy_setopt(curl.get(), option, value),
                               "curl_easy_setopt");
     }
 
     CurlHttpRequest &setVerifySsl(bool verify);
+    CurlHttpRequest &setProxy(std::optional<std::string> proxyUrl);
+    CurlHttpRequest &setCaInfo(std::optional<std::filesystem::path> caPath);
 
-    // New methods for logging and retries
+    // New methods for logging
     void setLogger(std::function<void(const std::string &)> newLogger) {
         logger = std::move(newLogger);
     }
 
-    void setMaxRetries(int retries) { maxRetries = retries; }
-
-    void setRetryDelay(long delay) { retryDelay = delay; }
-
-    // Modified sendRequest to include logging and retries
+    // Modified sendRequest to include redirect security and streaming
     template <typename... Args>
     HttpResponse sendRequest(const std::string &method, const std::string &url,
                              Args &&...args) {
         responseBody.clear();
         responseHeaders.clear();
+        rawResponseHeaders.clear();
         responseCode = 0;
         stoppedByCallback = false;
 
-        int attempts = 0;
+        std::string hopMethod = method;
+        std::string hopUrl = url;
+        bool redirectSuppressBody = false;
+        bool redirectStripSensitive = false;
+        long redirectsRemaining = maxRedirects;
+        bool effectiveFollowRedirects = followRedirects;
+        bool allowRedirectDowngrade = false;
+        bool firstHop = true;
         CURLcode res = CURLE_OK;
 
-        do {
-            if (attempts > 0 && logger) {
-                std::stringstream ss;
-                ss << "Retrying request to " << url << " (attempt "
-                   << attempts + 1 << "/" << maxRetries + 1 << ")";
-                logger(ss.str());
-            }
-
+        while (true) {
             curl_easy_reset(curl.get());
 
-            CurlSlist reqHeaders;
+            std::vector<std::pair<std::string, std::string>> headerPairs;
             userFramingHeaders.clear();
             for (const auto &kv : defaultHeaders) {
-                reqHeaders.setHeader(kv.first, kv.second);
+                if (redirectStripSensitive &&
+                    RequestDetail::isSensitiveHeader(kv.first)) {
+                    continue;
+                }
+                if (redirectSuppressBody &&
+                    RequestDetail::isFramingHeader(kv.first)) {
+                    continue;
+                }
+                RequestDetail::setHeaderInList(headerPairs, kv.first,
+                                               kv.second);
                 if (RequestDetail::isFramingHeader(kv.first)) {
                     userFramingHeaders.push_back(kv.first);
                 }
@@ -343,28 +397,58 @@ class CurlHttpRequest {
                     if (self.curl) {
                         curl_easy_reset(self.curl.get());
                     }
-                    self.activeHeaders = nullptr;
+                    self.activeHeaderPairs = nullptr;
                     self.activeTransfer = nullptr;
                     self.bodyKind = RequestBody::BodyKind::None;
                     self.userFramingHeaders.clear();
+                    self.rawDataHasContentType = false;
+                    self.suppressBody = false;
+                    self.stripSensitiveHeaders = false;
                     self.mime.reset();
                     self.currentUrl.clear();
+                    self.currentMethod.clear();
                 }
             } guard{*this};
 
-            TransferContext transfer{
-                responseBody, {},
-                {},           false,
-                false,        {},
-                std::nullopt, std::chrono::steady_clock::now(),
-                false,        curl.get(),
-                &responseCode};
-            activeHeaders = &reqHeaders;
+            TransferContext transfer{responseBody,
+                                     responseHeaders,
+                                     rawResponseHeaders,
+                                     {},
+                                     {},
+                                     {},
+                                     false,
+                                     false,
+                                     false,
+                                     {},
+                                     std::nullopt,
+                                     std::chrono::steady_clock::now(),
+                                     false,
+                                     0,
+                                     0,
+                                     0,
+                                     curl.get(),
+                                     &responseCode,
+                                     followRedirects,
+                                     maxRedirects,
+                                     false};
+            activeHeaderPairs = &headerPairs;
             activeTransfer = &transfer;
-            currentUrl = url;
+            currentUrl = hopUrl;
+            currentMethod = hopMethod;
+            suppressBody = redirectSuppressBody;
+            stripSensitiveHeaders = redirectStripSensitive;
 
             applyVerifySsl(verifySsl);
             applyFollowRedirects(followRedirects, maxRedirects);
+            CurlDetail::checkCurl(
+                curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L),
+                "CURLOPT_NOSIGNAL");
+            if (defaultProxy.has_value()) {
+                applyProxy(*defaultProxy);
+            }
+            if (defaultCaInfo.has_value()) {
+                applyCaInfo(*defaultCaInfo);
+            }
             if (defaultTimeout.has_value()) {
                 applyTimeout(*defaultTimeout);
             }
@@ -374,7 +458,7 @@ class CurlHttpRequest {
                 "CURLOPT_URL");
             CurlDetail::checkCurl(curl_easy_setopt(curl.get(),
                                                    CURLOPT_CUSTOMREQUEST,
-                                                   method.c_str()),
+                                                   hopMethod.c_str()),
                                   "CURLOPT_CUSTOMREQUEST");
             CurlDetail::checkCurl(curl_easy_setopt(curl.get(),
                                                    CURLOPT_WRITEFUNCTION,
@@ -387,14 +471,20 @@ class CurlHttpRequest {
                                                    CURLOPT_HEADERFUNCTION,
                                                    headerCallback),
                                   "CURLOPT_HEADERFUNCTION");
-            CurlDetail::checkCurl(curl_easy_setopt(curl.get(),
-                                                   CURLOPT_HEADERDATA,
-                                                   &responseHeaders),
-                                  "CURLOPT_HEADERDATA");
+            CurlDetail::checkCurl(
+                curl_easy_setopt(curl.get(), CURLOPT_HEADERDATA, &transfer),
+                "CURLOPT_HEADERDATA");
 
             (args(*this), ...);
 
-            RequestDetail::validateFramingHeaders(bodyKind, userFramingHeaders);
+            RequestDetail::validateFramingHeaders(bodyKind, userFramingHeaders,
+                                                  rawDataHasContentType);
+            effectiveFollowRedirects = transfer.followRedirects;
+            allowRedirectDowngrade = transfer.allowRedirectDowngrade;
+            if (firstHop) {
+                redirectsRemaining = transfer.maxRedirects;
+                firstHop = false;
+            }
 
             if (transfer.stopToken.stop_requested()) {
                 throw CurlError(CURLE_ABORTED_BY_CALLBACK,
@@ -416,6 +506,10 @@ class CurlHttpRequest {
                                       "CURLOPT_XFERINFODATA");
             }
 
+            CurlSlist reqHeaders;
+            for (const auto &kv : headerPairs) {
+                reqHeaders.setHeader(kv.first, kv.second);
+            }
             CurlDetail::checkCurl(curl_easy_setopt(curl.get(),
                                                    CURLOPT_HTTPHEADER,
                                                    reqHeaders.get()),
@@ -443,7 +537,7 @@ class CurlHttpRequest {
 
             if (logger) {
                 std::stringstream ss;
-                ss << method << " " << url
+                ss << hopMethod << " " << hopUrl
                    << " - Response Code: " << responseCode;
                 if (res != CURLE_OK && !transfer.stoppedByCallback) {
                     ss << " - Error: " << curl_easy_strerror(res);
@@ -451,38 +545,80 @@ class CurlHttpRequest {
                 logger(ss.str());
             }
 
+            if ((res == CURLE_OK) && effectiveFollowRedirects &&
+                RequestDetail::isRedirectStatus(responseCode)) {
+                auto locOpt = getResponseHeader("Location");
+                if (locOpt.has_value() && !locOpt->empty()) {
+                    if (redirectsRemaining-- <= 0) {
+                        throw CurlError(
+                            CURLE_TOO_MANY_REDIRECTS,
+                            "cURL error: Maximum redirect limit exceeded");
+                    }
+                    const std::string nextUrl =
+                        RequestDetail::resolveRedirectUrl(hopUrl, *locOpt);
+                    const auto fromOrigin = RequestDetail::parseOrigin(hopUrl);
+                    const auto toOrigin = RequestDetail::parseOrigin(nextUrl);
+                    if (!allowRedirectDowngrade &&
+                        fromOrigin.scheme == "https" &&
+                        toOrigin.scheme == "http") {
+                        throw std::runtime_error(
+                            "Redirect downgrade from HTTPS to HTTP blocked");
+                    }
+                    const bool crossedOrigin = !(fromOrigin == toOrigin);
+                    if (crossedOrigin) {
+                        redirectStripSensitive = true;
+                    }
+                    const bool hadBody =
+                        (bodyKind != RequestBody::BodyKind::None);
+                    if (responseCode == 303 ||
+                        ((responseCode == 301 || responseCode == 302) &&
+                         hopMethod == "POST")) {
+                        if (hopMethod != "HEAD") {
+                            hopMethod = "GET";
+                        }
+                        redirectSuppressBody = true;
+                    } else if ((responseCode == 307 || responseCode == 308) &&
+                               crossedOrigin && hadBody) {
+                        throw std::runtime_error(
+                            "Cross-origin redirect with request body blocked");
+                    }
+                    hopUrl = nextUrl;
+                    responseBody.clear();
+                    responseHeaders.clear();
+                    rawResponseHeaders.clear();
+                    responseCode = 0;
+                    continue;
+                }
+            }
+
             if (res == CURLE_OK || transfer.stoppedByCallback) {
+                if (transfer.onHeaders && !transfer.onHeadersFired) {
+                    transfer.onHeadersFired = true;
+                    transfer.onHeaders(responseCode, responseHeaders);
+                }
                 stoppedByCallback = transfer.stoppedByCallback;
                 res = CURLE_OK;
                 break;
             }
 
-            if (transfer.stopToken.stop_requested() || transfer.idleTimedOut ||
-                (transfer.onData && transfer.receivedAnyBytes)) {
-                break;
-            }
-
-            responseBody.clear();
-            responseHeaders.clear();
-            responseCode = 0;
-
-            attempts++;
-            if (attempts <= maxRetries) {
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(retryDelay));
-            }
-        } while (attempts <= maxRetries);
-
-        if (res != CURLE_OK) {
-            throw CurlError(res, "cURL error: " +
-                                     std::string(curl_easy_strerror(res)));
+            constexpr std::size_t kMaxErrorBody = 65536;
+            std::string boundedErrBody =
+                responseBody.size() > kMaxErrorBody
+                    ? responseBody.substr(0, kMaxErrorBody)
+                    : responseBody;
+            throw CurlError(
+                res, "cURL error: " + std::string(curl_easy_strerror(res)),
+                responseCode, responseHeaders, std::move(boundedErrBody),
+                transfer.receivedAnyBytes);
         }
 
         HttpResponse httpResponse;
         httpResponse.status = responseCode;
         httpResponse.text = responseBody;
         httpResponse.headers = responseHeaders;
+        httpResponse.rawHeaders = rawResponseHeaders;
         httpResponse.stoppedByCallback = stoppedByCallback;
+        httpResponse.partial = stoppedByCallback;
         return httpResponse;
     }
 
@@ -580,8 +716,13 @@ class CurlHttpRequest {
 
     struct TransferContext {
         std::string &responseBody;
+        std::map<std::string, std::string> &responseHeaders;
+        std::vector<std::pair<std::string, std::string>> &rawResponseHeaders;
         std::function<StreamControl(std::string_view)> onData;
+        std::function<void(int, const std::map<std::string, std::string> &)>
+            onHeaders;
         std::exception_ptr callbackException;
+        bool onHeadersFired{false};
         bool stoppedByCallback{false};
         bool receivedAnyBytes{false};
         std::stop_token stopToken;
@@ -589,14 +730,21 @@ class CurlHttpRequest {
         std::chrono::steady_clock::time_point lastProgressAt{
             std::chrono::steady_clock::now()};
         bool idleTimedOut{false};
+        curl_off_t lastDlNow{0};
+        curl_off_t lastUlNow{0};
+        std::size_t maxResponseSize{0};
         CURL *curl{nullptr};
         int *responseCode{nullptr};
+        bool followRedirects{false};
+        long maxRedirects{5};
+        bool allowRedirectDowngrade{false};
     };
 
     // cURL Handle and Data
     CurlDetail::curlraii_t curl;
     std::string responseBody;
     std::map<std::string, std::string> responseHeaders;
+    std::vector<std::pair<std::string, std::string>> rawResponseHeaders;
     void claimBody(RequestBody::BodyKind kind) {
         if (bodyKind != RequestBody::BodyKind::None) {
             throw std::logic_error("Multiple HTTP body modifiers");
@@ -606,26 +754,33 @@ class CurlHttpRequest {
 
     int responseCode{0};
     bool stoppedByCallback{false};
+    bool suppressBody{false};
+    bool stripSensitiveHeaders{false};
+    bool rawDataHasContentType{false};
     RequestBody::BodyKind bodyKind{RequestBody::BodyKind::None};
     std::vector<std::string> userFramingHeaders;
     std::vector<std::pair<std::string, std::string>> defaultHeaders;
-    CurlSlist *activeHeaders{nullptr};
+    std::vector<std::pair<std::string, std::string>> *activeHeaderPairs{
+        nullptr};
     TransferContext *activeTransfer{nullptr};
     CurlDetail::curlmimeraii_t mime;
     std::string currentUrl;
+    std::string currentMethod;
 
     std::function<void(const std::string &)> logger;
-    int maxRetries{0};
-    long retryDelay{1000}; // Default 1 second
-    bool followRedirects{true};
+    bool followRedirects{false};
     long maxRedirects{5};
     bool verifySsl{true};
     std::optional<std::chrono::milliseconds> defaultTimeout;
+    std::optional<std::string> defaultProxy;
+    std::optional<std::filesystem::path> defaultCaInfo;
 
   private:
     void applyTimeout(std::chrono::milliseconds timeout);
     void applyFollowRedirects(bool enable, long max);
     void applyVerifySsl(bool verify);
+    void applyProxy(const std::string &proxyUrl);
+    void applyCaInfo(const std::filesystem::path &caPath);
 };
 
 namespace CurlRequestArgs {
@@ -634,6 +789,7 @@ using RequestBody::Field;
 using RequestBody::Fields;
 using RequestBody::File;
 using RequestBody::Files;
+using RequestBody::Memory;
 
 struct ResponseJson {
 #ifdef CPPREQUEST_ENABLE_NLOHMANN_JSON
@@ -645,8 +801,11 @@ struct ResponseJson {
 
 struct Json {
     void operator()(CurlHttpRequest &request) const {
+        if (request.suppressBody) {
+            return;
+        }
         request.claimBody(RequestBody::BodyKind::Json);
-        request.setHeader("Content-Type", "application/json");
+        request.setBodyHeader("Content-Type", "application/json");
 
         CurlDetail::checkCurl(curl_easy_setopt(request.curl.get(),
                                                CURLOPT_POSTFIELDS,
@@ -668,75 +827,57 @@ struct Json {
     std::string body;
 };
 
-template <class ContiguousContainer = std::vector<uint8_t>> struct RawData {
-    RawData() = default;
-    RawData(const ContiguousContainer &body,
-            const std::string &contentType = "")
-        : body(body), contentType(contentType) {}
-    RawData(ContiguousContainer &&body, std::string contentType = "")
-        : body(std::move(body)), contentType(std::move(contentType)) {}
-
-    template <class T, std::size_t N>
-        requires(!std::convertible_to<const T (&)[N], ContiguousContainer>)
-    RawData(const T (&arr)[N], std::string contentType = "")
-        // Exclude the trailing null terminator '\0' from C string literals so
-        // it is not sent as part of the HTTP request body.
-        : body(std::begin(arr),
-               std::end(arr) - (std::is_same_v<std::remove_cv_t<T>, char> &&
-                                        N > 0 && arr[N - 1] == '\0'
-                                    ? 1
-                                    : 0)),
-          contentType(std::move(contentType)) {}
-
-    template <class T, std::size_t Extent>
-        requires(!std::convertible_to<std::span<T, Extent>,
-                                      ContiguousContainer>)
-    RawData(std::span<T, Extent> span, std::string contentType = "")
-        : body(std::begin(span), std::end(span)),
-          contentType(std::move(contentType)) {}
-
-    template <class T, std::size_t N>
-        requires(!std::convertible_to<const std::array<T, N> &,
-                                      ContiguousContainer>)
-    RawData(const std::array<T, N> &arr, std::string contentType = "")
-        : body(std::begin(arr), std::end(arr)),
-          contentType(std::move(contentType)) {}
-
-    RawData(const RawData &) = default;
-    RawData(RawData &&) = default;
-    RawData &operator=(const RawData &) = default;
-    RawData &operator=(RawData &&) = default;
+template <class ContiguousContainer = std::vector<uint8_t>>
+    requires std::ranges::contiguous_range<ContiguousContainer> &&
+             RequestBody::ByteLike<
+                 std::ranges::range_value_t<ContiguousContainer>>
+struct RawData : RequestDetail::RawDataBase<ContiguousContainer> {
+    using Base = RequestDetail::RawDataBase<ContiguousContainer>;
+    using Base::Base;
 
     void operator()(CurlHttpRequest &request) const {
+        if (request.suppressBody) {
+            return;
+        }
         request.claimBody(RequestBody::BodyKind::RawData);
-        const auto byteSize =
-            body.size() * sizeof(typename ContiguousContainer::value_type);
-        CurlDetail::checkCurl(curl_easy_setopt(request.curl.get(),
-                                               CURLOPT_POSTFIELDS, body.data()),
-                              "CURLOPT_POSTFIELDS");
+        const auto byteSize = this->template checkedByteSize<curl_off_t>();
         CurlDetail::checkCurl(
-            curl_easy_setopt(request.curl.get(), CURLOPT_POSTFIELDSIZE_LARGE,
-                             static_cast<curl_off_t>(byteSize)),
-            "CURLOPT_POSTFIELDSIZE_LARGE");
+            curl_easy_setopt(request.curl.get(), CURLOPT_POSTFIELDS,
+                             this->body.empty() ? static_cast<const void *>("")
+                                                : static_cast<const void *>(
+                                                      this->body.data())),
+            "CURLOPT_POSTFIELDS");
+        CurlDetail::checkCurl(curl_easy_setopt(request.curl.get(),
+                                               CURLOPT_POSTFIELDSIZE_LARGE,
+                                               byteSize),
+                              "CURLOPT_POSTFIELDSIZE_LARGE");
 
-        if (!contentType.empty()) {
-            request.setHeader("Content-Type", contentType);
+        if (!this->contentType.empty()) {
+            request.rawDataHasContentType = true;
+            request.setBodyHeader("Content-Type", this->contentType);
         }
     }
-
-    ContiguousContainer body;
-    std::string contentType;
 };
+
+template <class ContiguousContainer>
+    requires std::ranges::contiguous_range<ContiguousContainer> &&
+             RequestBody::ByteLike<
+                 std::ranges::range_value_t<ContiguousContainer>>
+RawData(ContiguousContainer, std::string = "") -> RawData<ContiguousContainer>;
 
 template <std::size_t N>
 RawData(const char (&)[N], std::string = "") -> RawData<std::string>;
 
-template <class T, std::size_t N>
+template <RequestBody::ByteLike T, std::size_t N>
 RawData(const T (&)[N], std::string = "") -> RawData<std::vector<T>>;
 
-template <class T, std::size_t Extent>
+template <RequestBody::ByteLike T, std::size_t Extent>
 RawData(std::span<T, Extent>, std::string = "")
     -> RawData<std::vector<std::remove_cv_t<T>>>;
+
+template <RequestBody::ByteLike T, std::size_t N>
+RawData(const std::array<T, N> &, std::string = "")
+    -> RawData<std::array<T, N>>;
 
 struct Form {
     Form() = default;
@@ -754,8 +895,12 @@ struct Form {
     }
 
     void operator()(CurlHttpRequest &request) const {
+        if (request.suppressBody) {
+            return;
+        }
         request.claimBody(RequestBody::BodyKind::Form);
-        request.setHeader("Content-Type", "application/x-www-form-urlencoded");
+        request.setBodyHeader("Content-Type",
+                              "application/x-www-form-urlencoded");
 
         CurlDetail::checkCurl(curl_easy_setopt(request.curl.get(),
                                                CURLOPT_POSTFIELDS,
@@ -782,14 +927,25 @@ struct Form {
 struct Headers {
     void operator()(CurlHttpRequest &request) const {
         for (const auto &header : headers) {
-            if (RequestDetail::isFramingHeader(header.first)) {
-                request.userFramingHeaders.push_back(header.first);
-            }
             request.setHeader(header.first, header.second);
         }
     }
 
     std::map<std::string, std::string> headers;
+};
+
+struct FollowRedirects {
+    void operator()(CurlHttpRequest &request) const {
+        if (request.activeTransfer) {
+            request.activeTransfer->followRedirects = enable;
+            request.activeTransfer->maxRedirects = max;
+            request.activeTransfer->allowRedirectDowngrade = allowDowngrade;
+        }
+    }
+
+    bool enable{true};
+    long max{5};
+    bool allowDowngrade{false};
 };
 
 struct Timeout {
@@ -893,9 +1049,8 @@ struct CurlMimeSink {
                                                  "multipart field name");
         RequestDetail::validateMultipartMetadata(file.filename,
                                                  "multipart filename", true);
-        RequestDetail::validateMultipartMetadata(file.contentType,
-                                                 "multipart content type",
-                                                 true);
+        RequestDetail::validateMultipartMetadata(
+            file.contentType, "multipart content type", true);
         const std::string effectiveFilename =
             file.filename.empty() ? file.path.filename().string()
                                   : file.filename;
@@ -922,6 +1077,36 @@ struct CurlMimeSink {
                 "curl_mime_type");
         }
     }
+
+    void addMemory(const Memory &mem) {
+        RequestDetail::validateMultipartMetadata(mem.name,
+                                                 "multipart field name");
+        RequestDetail::validateMultipartMetadata(mem.filename,
+                                                 "multipart filename", true);
+        RequestDetail::validateMultipartMetadata(
+            mem.contentType, "multipart content type", true);
+
+        curl_mimepart *part = curl_mime_addpart(mime);
+        if (!part) {
+            throw std::runtime_error("curl_mime_addpart failed");
+        }
+        CurlDetail::checkCurl(curl_mime_name(part, mem.name.c_str()),
+                              "curl_mime_name");
+        const char *ptr = mem.data.empty()
+                              ? ""
+                              : reinterpret_cast<const char *>(mem.data.data());
+        CurlDetail::checkCurl(curl_mime_data(part, ptr, mem.data.size()),
+                              "curl_mime_data");
+        if (!mem.filename.empty()) {
+            CurlDetail::checkCurl(
+                curl_mime_filename(part, mem.filename.c_str()),
+                "curl_mime_filename");
+        }
+        if (!mem.contentType.empty()) {
+            CurlDetail::checkCurl(curl_mime_type(part, mem.contentType.c_str()),
+                                  "curl_mime_type");
+        }
+    }
 };
 
 template <class... Parts>
@@ -929,6 +1114,10 @@ struct Multipart : RequestDetail::MultipartBase<Parts...> {
     using RequestDetail::MultipartBase<Parts...>::MultipartBase;
 
     void operator()(CurlHttpRequest &request) const {
+        if (request.suppressBody) {
+            return;
+        }
+        RequestDetail::validateMultipartMethod(request.currentMethod);
         request.claimBody(RequestBody::BodyKind::Multipart);
 
         request.mime.reset(curl_mime_init(request.curl.get()));
@@ -1060,18 +1249,93 @@ struct SaveToFile {
 
 struct Cert {
     Cert() = default;
-    explicit Cert(std::string cert) : cert(std::move(cert)) {}
+    explicit Cert(std::filesystem::path cert) : cert(std::move(cert)) {}
     Cert(const Cert &) = default;
     Cert(Cert &&) = default;
     Cert &operator=(const Cert &) = default;
     Cert &operator=(Cert &&) = default;
     void operator()(CurlHttpRequest &request) const {
+        if (cert.empty()) {
+            throw std::invalid_argument("Cert path cannot be empty");
+        }
+        const std::string s = cert.string();
         CurlDetail::checkCurl(
-            curl_easy_setopt(request.curl.get(), CURLOPT_SSLCERT, cert.c_str()),
+            curl_easy_setopt(request.curl.get(), CURLOPT_SSLCERT, s.c_str()),
             "CURLOPT_SSLCERT");
     }
 
-    std::string cert;
+    std::filesystem::path cert;
+};
+
+struct Key {
+    Key() = default;
+    explicit Key(std::filesystem::path key) : key(std::move(key)) {}
+    void operator()(CurlHttpRequest &request) const {
+        if (key.empty()) {
+            throw std::invalid_argument("Key path cannot be empty");
+        }
+        const std::string s = key.string();
+        CurlDetail::checkCurl(
+            curl_easy_setopt(request.curl.get(), CURLOPT_SSLKEY, s.c_str()),
+            "CURLOPT_SSLKEY");
+    }
+
+    std::filesystem::path key;
+};
+
+struct CaInfo {
+    CaInfo() = default;
+    explicit CaInfo(std::filesystem::path path) : path(std::move(path)) {}
+    void operator()(CurlHttpRequest &request) const { request.setCaInfo(path); }
+
+    std::filesystem::path path;
+};
+
+struct Proxy {
+    Proxy() = default;
+    explicit Proxy(std::string url) : url(std::move(url)) {}
+    void operator()(CurlHttpRequest &request) const { request.setProxy(url); }
+
+    std::string url;
+};
+
+template <class Fn>
+    requires std::invocable<Fn &, CURL *>
+struct WithCurl {
+    explicit WithCurl(Fn fn) : callback(std::move(fn)) {}
+    void operator()(CurlHttpRequest &request) const {
+        callback(request.curl.get());
+    }
+
+    Fn callback;
+};
+
+template <class Fn> WithCurl(Fn) -> WithCurl<std::decay_t<Fn>>;
+
+struct MaxResponseSize {
+    explicit MaxResponseSize(std::size_t bytes) : maxBytes(bytes) {}
+    void operator()(CurlHttpRequest &request) const {
+        if (request.activeTransfer) {
+            request.activeTransfer->maxResponseSize = maxBytes;
+        }
+    }
+
+    std::size_t maxBytes{0};
+};
+
+struct OnHeaders {
+    template <class Fn>
+        requires std::invocable<Fn &, int,
+                                const std::map<std::string, std::string> &>
+    explicit OnHeaders(Fn fn) : callback(std::move(fn)) {}
+    void operator()(CurlHttpRequest &request) const {
+        if (request.activeTransfer) {
+            request.activeTransfer->onHeaders = callback;
+        }
+    }
+
+    std::function<void(int, const std::map<std::string, std::string> &)>
+        callback;
 };
 
 struct Params {

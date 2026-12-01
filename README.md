@@ -1,125 +1,209 @@
-# C++ HTTP Request Library
+# CppRequests
 
-A C++ HTTP client library providing both Poco and cURL implementations for making various types of HTTP requests. Supports JSON handling, form data, file uploads, custom headers, and timeouts.
-Inspired by [requests](https://docs.python-requests.org/en/master/) library in Python.
+Modern C++20 HTTP client library with a composable variadic-argument API, RAII resource management, streaming/SSE support, and selectable **libcurl** (default) and **POCO** backends.
 
-***Note**: This library is a work in progress and may not be suitable for production use.*
-***Note**: The API is subject to change.*
+## Backend Selection
 
-## Contributions
+Include [`include/CppRequests.hpp`](include/CppRequests.hpp):
+- Default backend: `CurlHttpRequest` (`HttpRequest` / `RequestArgs`).
+- POCO backend: define `PREFER_POCO` before including `CppRequests.hpp` (requires `CPPREQUESTS_ENABLE_POCO=ON`).
 
-Contributions are welcome! If you have suggestions for improvements or new features, feel free to open an issue or submit a pull request. Please ensure that your code adheres to the project's coding standards and includes appropriate tests.
-I am adding new features and improvements as I find time, but I would appreciate any help in making this library more useful.
+## CMake Integration
 
-## Features
+CppRequests is self-contained and exposes `cpprequests::cpprequests`. Warnings, sanitizers, examples, and tests are scoped strictly to CppRequests targets and default to `OFF` when consumed as a subproject.
 
-- **Multiple Backends**: Choose between Poco or cURL implementations
-- **HTTP Methods**: GET, POST, PUT, PATCH, DELETE
-- **Data Formats**:
-  - JSON payloads
-  - Form data
-  - Raw data
-  - File uploads (multipart/form-data)
-- **Custom Headers**
-- **Timeout Configuration**
-- **Response Handling**:
-  - Status code checking
-  - JSON response parsing
+```cmake
+add_subdirectory(vendor/cpprequests SYSTEM)
 
-## Installation
+target_link_libraries(my_app PRIVATE cpprequests::cpprequests)
+```
 
-1. **Dependencies**:
-   - Poco Libraries (Foundation, Net, NetSSL, JSON)
-   - cURL library
-   - nlohmann/json for JSON handling
-   - Google Test (for tests)
+With `FetchContent`:
 
-2. **Include in your project**:
-   - Add the `include` directory to your include path and include `CppRequests.hpp` (uses cURL by default; define `PREFER_POCO` to use the Poco backend)
-   - Link with required libraries (`curl`, or `PocoJSON`, `PocoNetSSL`, `PocoNet`, `PocoFoundation` when using Poco)
+```cmake
+include(FetchContent)
+FetchContent_Declare(
+    cpprequests
+    GIT_REPOSITORY https://github.com/Fabio3rs/cpprequests.git
+    GIT_TAG main
+)
+FetchContent_MakeAvailable(cpprequests)
+target_link_libraries(my_app PRIVATE cpprequests::cpprequests)
+```
+
+### CMake Options
+
+| Option | Default (Top-Level / Subproject) | Description |
+| --- | --- | --- |
+| `CPPREQUESTS_ENABLE_POCO` | `ON` | Enable optional POCO backend |
+| `CPPREQUESTS_ENABLE_JSON` | `ON` | Enable optional `nlohmann/json` helpers |
+| `ENABLE_TESTS` | `ON` / `OFF` | Build GoogleTest suite |
+| `ENABLE_SANITIZERS` | `ON` / `OFF` | Enable ASan + UBSan on CppRequests targets |
+| `CPPREQUESTS_BUILD_EXAMPLES` | `ON` / `OFF` | Build `src/main.cpp` example binary |
+
+## Backend Capabilities
+
+| Feature | libcurl (`CurlHttpRequest`) | POCO (`PocoHttpRequest`) |
+| --- | --- | --- |
+| HTTP/HTTPS (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) | Yes | Yes |
+| `Json`, `RawData`, `Form`, `Multipart` (`Field`, `Fields`, `File`, `Files`, `Memory`) | Yes | Yes |
+| `Timeout`, `ConnectTimeout` (ms) | Yes | Yes |
+| `LowSpeedTimeout`, `IdleTimeout` (upload & download progress) | Yes | — |
+| `OnData`, `OnSse`, `OnHeaders`, `SaveToStream`, `SaveToFile`, `MaxResponseSize` | Yes | Yes |
+| `StopToken` (`std::stop_token`) | Yes | — |
+| `Proxy` (`http://`, `https://`, `socks5://`, `Proxy{""}`) | Yes | HTTP proxy only |
+| `CaInfo`, `Cert`, `Key`, `VerifySsl` | Yes | — |
+| `WithCurl` native escape hatch | Yes | — |
+| Safe `FollowRedirects` (disabled by default, cross-origin stripping, no HTTPS→HTTP downgrade) | Yes | Yes |
+| Structured `TransportErrorCategory` (`CurlError`) | Yes | Throws `std::runtime_error` |
+| Repeated response headers (`HttpResponse::headerValues`) | Yes | Yes |
 
 ## Usage Examples
 
-### GET Request
+### Basic & JSON Requests
+
 ```cpp
 #include "CppRequests.hpp"
 
-HttpRequest request;
-request.get("http://127.0.0.1:5000/get");
-auto response = request.getResponseJson();
+using namespace RequestArgs;
+using namespace std::chrono_literals;
+
+HttpRequest client;
+auto resp = client.request(
+    "POST",
+    "https://api.example.com/v1/embeddings",
+    Headers{{{"Authorization", "Bearer " + token}}},
+    Json(nlohmann::json{{"model", "text-embedding-3-small"}, {"input", "hello"}}),
+    ConnectTimeout{5s},
+    Timeout{30s}
+);
+resp.raiseForStatus();
 ```
 
-### POST with JSON
-```cpp
-nlohmann::json data = {{"key", "value"}};
-request.post("http://127.0.0.1:5000/post", RequestArgs::Json(data));
-```
+### Persistent Headers & Settings
 
-### PUT with Raw Data
-```cpp
-request.put("http://127.0.0.1:5000/put",
-            RequestArgs::RawData{"raw content", "text/plain"});
-```
+Headers and defaults configured on the client (`setHeader`, `setTimeout`, `setProxy`, `setCaInfo`, `setVerifySsl`, `setFollowRedirects`) persist across requests, while per-request modifiers (`Headers`, `Timeout`, `Proxy`, `CaInfo`, `VerifySsl`, `FollowRedirects`, `WithCurl`) are isolated to that single call.
 
-### File Upload
-```cpp
-RequestArgs::Files::File file = {"filename.txt", "/path/to/file.txt"};
-request.post("http://127.0.0.1:5000/upload", RequestArgs::Files{{file}});
-```
+Header names are validated as RFC 7230 tokens and values reject control characters. Framing headers (`Content-Type`, `Content-Length`, `Transfer-Encoding`) set by the user are rejected when they conflict with body modifiers (`Multipart`, `Form`, `Json`, or `RawData` with an explicit `contentType`).
 
-### Custom Headers
+### Form (`application/x-www-form-urlencoded`)
+
 ```cpp
-request.get(
-    "http://127.0.0.1:5000/get",
-    RequestArgs::Headers{{{"X-Custom-Header", "header-value"}}}
+auto tokenResp = client.request(
+    "POST",
+    tokenEndpoint,
+    Form{
+        Field{"grant_type", "authorization_code"},
+        Field{"code", code},
+        Fields{{{"scope", "read"}, {"scope", "write"}}}
+    }
 );
 ```
 
-### Timeout Configuration
+### Multipart (`Field`, `Fields`, `File`, `Files`, `Memory`)
+
+Allowed with `POST`, `PUT`, and `PATCH` (other methods throw `std::logic_error` before transfer).
+
 ```cpp
-request.setTimeout(5);  // 5 seconds
+auto uploadResp = client.request(
+    "POST",
+    endpoint,
+    Multipart{
+        Field{"purpose", "assistants"},
+        File{.name = "doc", .path = localPath, .filename = "report.pdf", .contentType = "application/pdf"},
+        Memory{.name = "audio", .data = wavBytes, .filename = "clip.wav", .contentType = "audio/wav"}
+    }
+);
 ```
 
-## Running Tests
+Use `Memory::from("file", bytesSpan, "data.bin", "application/octet-stream")` to copy from `std::string`, `std::string_view`, `std::span<const std::byte>`, or byte vectors.
 
-1. **Prerequisites**:
-   - Test server running on `localhost:5000`
-   - Install Python dependencies for test server:
-     ```bash
-     pip install flask
-     ```
+### RawData
 
-2. **Start test server**:
-   ```bash
-   python testserver.py
-   ```
-
-3. **Build and run tests**:
-   ```bash
-   mkdir build && cd build
-   cmake .. && make
-   ctest --output-on-failure
-   ```
-
-## Test Server Endpoints
-
-The test server should implement these endpoints:
-- `GET /get`
-- `POST /post`
-- `PUT /put`
-- `PATCH /patch`
-- `DELETE /delete`
-- `POST /upload` (for file uploads)
-- `GET /timeout_test` (delayed response)
-
-## Error Handling
-
-The library throws `std::runtime_error` for network errors and timeouts. Always wrap calls in try-catch blocks:
+`RawData` is restricted to byte-like contiguous containers (`char`, `unsigned char`, `std::uint8_t`, `std::byte`). To send the raw byte representation of larger types, pass `std::as_bytes(std::span{values})`. Embedded `'\0'` bytes are preserved; C string literals strip only the single trailing null terminator.
 
 ```cpp
-try {
-    request.get("http://example.com");
-} catch (const std::exception& e) {
-    // Handle error
-}
+std::vector<std::uint32_t> values{1, 2, 3};
+client.request("PUT", url, RawData{std::as_bytes(std::span{values}), "application/octet-stream"});
+```
+
+### Streaming, SSE, File Downloads, and Cancellation
+
+```cpp
+std::stop_source stop;
+auto sseResp = client.request(
+    "POST",
+    endpoint,
+    Json(payload),
+    ConnectTimeout{5s},
+    IdleTimeout{60s},
+    Timeout{0s},
+    StopToken{stop.get_token()},
+    OnSse{[](const SseEvent& ev) {
+        if (ev.data == "[DONE]") return StreamControl::Continue;
+        std::cout << ev.data << '\n';
+        return StreamControl::Continue;
+    }}
+);
+```
+
+- `SaveToStream{ostream}` / `SaveToFile{path}` stream response bytes directly without buffering the entire body in memory.
+- `MaxResponseSize{16 * 1024 * 1024}` caps buffered responses.
+- `OnHeaders{[](int status, const auto& headers) { ... }}` fires once when final response headers arrive.
+- `SseParser` can also be used standalone (`SseParser parser{callback}; parser.feed(chunk);`).
+
+### Proxy, TLS, and Native Escape Hatch
+
+```cpp
+auto resp = client.request(
+    "GET",
+    "https://internal.service/health",
+    Proxy{"http://127.0.0.1:8080"},
+    CaInfo{"/path/to/ca.pem"},
+    Cert{"/path/to/client.pem"},
+    Key{"/path/to/client.key"}
+);
+
+// Disable proxy (and ignore environment proxy variables):
+client.request("GET", url, Proxy{""});
+
+// Temporary libcurl option applied after curl_easy_reset():
+client.request("GET", url, WithCurl{[](CURL* h) {
+    curl_easy_setopt(h, CURLOPT_USERAGENT, "my-app/1.0");
+}});
+```
+
+### Redirects
+
+Automatic redirects are **disabled by default** (`FollowRedirects{false}`). When enabled via `FollowRedirects{true, maxRedirects}`:
+- Non-HTTP/HTTPS protocols are blocked.
+- HTTPS → HTTP downgrades are blocked by default.
+- Cross-origin redirects strip sensitive headers (`Authorization`, `Cookie`, `Proxy-Authorization`, `X-Api-Key`, `Api-Key`, etc.).
+- `301`/`302` (`POST`) and `303` transition to `GET` and drop the request body; cross-origin `307`/`308` with a request body are blocked.
+
+### Error Handling & `Retry-After`
+
+`CurlError` preserves `code()` (`CURLcode`), `category()` (`TransportErrorCategory`), `httpStatus()`, `headers()`, bounded `errorBody()`, and `partialTransfer()`. `HttpResponse` exposes `retryAfter()` (parsing seconds and HTTP-date), `headerValues(key)` (preserving repeated headers like `Set-Cookie`), `stoppedByCallback`, and `partial`.
+
+CppRequests performs **one transfer per call** (excluding explicit redirects) and does not perform automatic retries; retry policies belong in the caller.
+
+### Ownership, Lifetime, and Concurrency
+
+- All handles (`CURL*`, `curl_slist*`, `curl_mime*`, POCO `PartSource`, `std::ofstream`) are RAII-managed.
+- `CurlHttpRequest` configures `CURLOPT_NOSIGNAL = 1L` for multithreaded applications. Independent client instances can execute concurrently across threads without external locking. A single client instance must **not** be shared concurrently across threads or moved while a request is active.
+
+### Custom Modifiers & Multipart Parts
+
+Any callable `void(HttpRequest&)` can act as a request modifier, and any callable `void(Sink&)` can act as a `Multipart` part.
+
+## Building & Running Tests
+
+```bash
+# Start local test server
+.venv/bin/python tests/testserver.py &
+
+# Configure, build, and run tests
+cmake -B build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
 ```

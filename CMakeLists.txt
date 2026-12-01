@@ -1,100 +1,91 @@
-cmake_minimum_required(VERSION 3.12)
+cmake_minimum_required(VERSION 3.16)
 project(CppRequests C CXX)
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_C_STANDARD 11)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-set(CMAKE_CXX_EXTENSIONS ON)
-set(CMAKE_C_EXTENSIONS ON)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(CPPREQUESTS_IS_TOP_LEVEL ON)
+else()
+    set(CPPREQUESTS_IS_TOP_LEVEL OFF)
+endif()
 
-option(ENABLE_TESTS "Enable tests" ON)
-option(ENABLE_SANITIZERS "Enable sanitizers" ON)
+option(ENABLE_TESTS "Enable tests" ${CPPREQUESTS_IS_TOP_LEVEL})
+option(ENABLE_SANITIZERS "Enable sanitizers" ${CPPREQUESTS_IS_TOP_LEVEL})
+option(CPPREQUESTS_BUILD_EXAMPLES "Build example executable" ${CPPREQUESTS_IS_TOP_LEVEL})
+option(CPPREQUESTS_ENABLE_POCO "Enable optional POCO backend" ON)
+option(CPPREQUESTS_ENABLE_JSON "Enable optional nlohmann_json support" ON)
 
-if (${CMAKE_CXX_COMPILER_ID} STREQUAL "GNU")
-    message(STATUS "Setting G++ flags")
-    add_compile_options(-Wall -Werror -Wextra -Wformat-security -Wconversion -Wsign-conversion  -Wno-gnu -Wno-gnu-statement-expression)
-elseif(${CMAKE_CXX_COMPILER_ID} STREQUAL "MSVC")
-    message(STATUS "Setting MSVC flags")
-    add_compile_options(/W4 /WX)
-elseif(${CMAKE_CXX_COMPILER_ID} STREQUAL "Clang")
-    message(STATUS "Setting Clang flags")
-    add_compile_options(-Werror -Weverything -Wno-covered-switch-default -Wno-disabled-macro-expansion -Wno-c++98-compat -Wno-c++98-compat-pedantic -Wno-padded -Wno-global-constructors -Wno-exit-time-destructors -Wno-weak-vtables -Wno-documentation -Wno-documentation-unknown-command)
+set(CPPREQUESTS_WARN_FLAGS "")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(CPPREQUESTS_WARN_FLAGS -Wall -Werror -Wextra -Wformat-security -Wconversion -Wsign-conversion)
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    set(CPPREQUESTS_WARN_FLAGS /W4 /WX)
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    set(CPPREQUESTS_WARN_FLAGS -Wall -Werror -Wextra -Wformat-security -Wconversion -Wsign-conversion)
+endif()
+
+set(CPPREQUESTS_SAN_COMPILE_FLAGS "")
+set(CPPREQUESTS_SAN_LINK_FLAGS "")
+if(ENABLE_SANITIZERS AND NOT MSVC)
+    set(CPPREQUESTS_SAN_COMPILE_FLAGS
+        -fno-omit-frame-pointer -fsanitize=address,undefined -g)
+    set(CPPREQUESTS_SAN_LINK_FLAGS
+        -fno-omit-frame-pointer -fsanitize=address,undefined -g)
+endif()
+
+find_package(CURL REQUIRED)
+
+set(CPPREQUESTS_HAS_POCO FALSE)
+if(CPPREQUESTS_ENABLE_POCO)
+    find_package(Poco COMPONENTS Crypto JSON Net NetSSL)
+    if(Poco_FOUND)
+        set(CPPREQUESTS_HAS_POCO TRUE)
+    endif()
+endif()
+
+set(NLOHMANN_JSON_AVAILABLE FALSE)
+if(CPPREQUESTS_ENABLE_JSON)
+    find_package(nlohmann_json)
+    if(nlohmann_json_FOUND)
+        set(NLOHMANN_JSON_AVAILABLE TRUE)
+    endif()
+endif()
+
+add_library(CppRequests_lib STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/CurlHttpRequest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/lib.cpp"
+)
+add_library(cpprequests::cpprequests ALIAS CppRequests_lib)
+
+target_compile_features(CppRequests_lib PUBLIC cxx_std_20)
+target_include_directories(CppRequests_lib PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+)
+target_link_libraries(CppRequests_lib PUBLIC CURL::libcurl)
+target_compile_options(CppRequests_lib PRIVATE ${CPPREQUESTS_WARN_FLAGS} ${CPPREQUESTS_SAN_COMPILE_FLAGS})
+target_link_options(CppRequests_lib PRIVATE ${CPPREQUESTS_SAN_LINK_FLAGS})
+
+if(CPPREQUESTS_HAS_POCO)
+    target_link_libraries(CppRequests_lib PUBLIC ${Poco_LIBRARIES})
+    target_compile_definitions(CppRequests_lib PUBLIC CPPREQUESTS_HAS_POCO)
+endif()
+
+if(NLOHMANN_JSON_AVAILABLE)
+    target_link_libraries(CppRequests_lib PUBLIC nlohmann_json::nlohmann_json)
+    target_compile_definitions(CppRequests_lib PUBLIC CPPREQUEST_ENABLE_NLOHMANN_JSON)
+endif()
+
+if(CPPREQUESTS_BUILD_EXAMPLES)
+    add_executable(CppRequests "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+    target_link_libraries(CppRequests PRIVATE CppRequests_lib)
+    target_compile_options(CppRequests PRIVATE ${CPPREQUESTS_WARN_FLAGS} ${CPPREQUESTS_SAN_COMPILE_FLAGS})
+    target_link_options(CppRequests PRIVATE ${CPPREQUESTS_SAN_LINK_FLAGS})
 endif()
 
 if(ENABLE_TESTS)
     include(CTest)
     enable_testing()
     find_package(GTest)
-
     if(GTest_FOUND)
         include(GoogleTest)
+        add_subdirectory(tests)
     endif()
-endif()
-
-find_package(CURL REQUIRED)
-find_package(Poco COMPONENTS Crypto JSON Net NetSSL)
-
-# Find nlohmann_json package (optional for JSON functionality)
-find_package(nlohmann_json)
-
-if(nlohmann_json_FOUND)
-    message(STATUS "Found nlohmann_json package - JSON support enabled")
-    add_definitions(-DCPPREQUEST_ENABLE_NLOHMANN_JSON)
-    set(NLOHMANN_JSON_AVAILABLE TRUE)
-else()
-    message(STATUS "nlohmann_json package not found - JSON support disabled")
-    set(NLOHMANN_JSON_AVAILABLE FALSE)
-endif()
-
-if(ENABLE_SANITIZERS)
-    add_compile_options(-fno-omit-frame-pointer -fsanitize=address -fsanitize=alignment -fsanitize=bool -fsanitize=bounds -fsanitize=enum -fsanitize=float-cast-overflow -fsanitize=float-divide-by-zero -fsanitize=integer-divide-by-zero -fsanitize=nonnull-attribute -fsanitize=pointer-compare -fsanitize=pointer-overflow -fsanitize=pointer-subtract -fsanitize=return -fsanitize=returns-nonnull-attribute -fsanitize=shift -fsanitize=signed-integer-overflow -fsanitize=undefined -fsanitize=unreachable -fsanitize=vla-bound -fsanitize=vptr -g)
-    add_link_options(-fno-omit-frame-pointer -fsanitize=address -fsanitize=alignment -fsanitize=bool -fsanitize=bounds -fsanitize=enum -fsanitize=float-cast-overflow -fsanitize=float-divide-by-zero -fsanitize=integer-divide-by-zero -fsanitize=nonnull-attribute -fsanitize=pointer-compare -fsanitize=pointer-overflow -fsanitize=pointer-subtract -fsanitize=return -fsanitize=returns-nonnull-attribute -fsanitize=shift -fsanitize=signed-integer-overflow -fsanitize=undefined -fsanitize=unreachable -fsanitize=vla-bound -fsanitize=vptr -g)
-
-    if(${CMAKE_CXX_COMPILER_ID} STREQUAL "Clang")
-        message(STATUS "Setting Clang sanitize flags")
-        add_compile_options(-fsanitize=implicit-conversion -fsanitize=unsigned-integer-overflow)
-        add_link_options(-fsanitize=implicit-conversion -fsanitize=unsigned-integer-overflow)
-    endif()
-endif()
-
-# Add include directory
-include_directories(include)
-
-# Function to filter out excluded files
-function(filter_out excluded output)
-    set(result "")
-    foreach(file ${${output}})
-        if(NOT "${file}" IN_LIST ${excluded})
-            list(APPEND result ${file})
-        endif()
-    endforeach()
-    set(${output} "${result}" PARENT_SCOPE)
-endfunction()
-
-# Add source files
-file(GLOB_RECURSE SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
-
-# Exclude specific files
-set(EXCLUDE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
-filter_out(EXCLUDE_FILES SOURCES)
-
-message(STATUS "Sources: ${SOURCES}")
-
-add_library(CppRequests_lib STATIC ${SOURCES})
-add_library(cpprequests::cpprequests ALIAS CppRequests_lib)
-target_include_directories(CppRequests_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(CppRequests_lib PUBLIC CURL::libcurl ${Poco_LIBRARIES})
-
-# Link nlohmann_json to the library if available
-if(NLOHMANN_JSON_AVAILABLE)
-    target_link_libraries(CppRequests_lib PUBLIC nlohmann_json::nlohmann_json)
-endif()
-
-# Add executable
-add_executable(CppRequests "src/main.cpp")
-target_link_libraries(CppRequests CppRequests_lib)
-
-if(ENABLE_TESTS)
-    add_subdirectory(tests)
 endif()

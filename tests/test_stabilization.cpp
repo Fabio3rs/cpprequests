@@ -2,14 +2,18 @@
 #include "CurlHttpRequest.hpp"
 #include "PocoHttpRequest.hpp"
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <netinet/in.h>
 #include <span>
 #include <sstream>
 #include <stop_token>
+#include <sys/socket.h>
 #include <thread>
 #include <type_traits>
+#include <unistd.h>
 #include <vector>
 
 static_assert(!std::is_copy_constructible_v<CurlHttpRequest>);
@@ -749,10 +753,10 @@ TEST(StabilizationUnit, FieldsMultiplicityMetadataValidationAndRawDataSpan) {
 
     const std::vector<uint8_t> bytes{'X', '\0', 'Y'};
     const CurlRequestArgs::RawData curlSpanRaw{std::span<const uint8_t>{bytes},
-                                             "application/octet-stream"};
+                                               "application/octet-stream"};
     EXPECT_EQ(curlSpanRaw.body, bytes);
     const PocoRequestArgs::RawData pocoSpanRaw{std::span<const uint8_t>{bytes},
-                                             "application/octet-stream"};
+                                               "application/octet-stream"};
     EXPECT_EQ(pocoSpanRaw.body, bytes);
 }
 
@@ -765,11 +769,13 @@ template <class RequestT, class ArgsTag> void runSharedMultipartSuite() {
     const std::filesystem::path txtPath = tmpDir / "note.txt";
 
     // Write binary payload with NULs and non-ASCII bytes; known SHA-256:
-    // python3 -c "import hashlib; print(hashlib.sha256(b'\x00\x01\xff\x00hello\x80\xfe').hexdigest())"
+    // python3 -c "import hashlib;
+    // print(hashlib.sha256(b'\x00\x01\xff\x00hello\x80\xfe').hexdigest())"
     const std::string binBytes("\x00\x01\xff\x00hello\x80\xfe", 11);
     {
         std::ofstream ofs(binPath, std::ios::binary | std::ios::trunc);
-        ofs.write(binBytes.data(), static_cast<std::streamsize>(binBytes.size()));
+        ofs.write(binBytes.data(),
+                  static_cast<std::streamsize>(binBytes.size()));
     }
     {
         std::ofstream ofs(txtPath, std::ios::binary | std::ios::trunc);
@@ -832,22 +838,22 @@ template <class RequestT, class ArgsTag> void runSharedMultipartSuite() {
             EXPECT_EQ(parts[6]["value"], "final");
         }
 
-        // Framing header conflicts (via Headers{} in both orders and persistent)
-        EXPECT_THROW(
-            req.request("POST", "http://127.0.0.1:5000/multipart_inspect", mp,
-                        typename ArgsTag::Headers{
-                            {{"Content-Type", "application/json"}}}),
-            std::logic_error);
+        // Framing header conflicts (via Headers{} in both orders and
+        // persistent)
+        EXPECT_THROW(req.request("POST",
+                                 "http://127.0.0.1:5000/multipart_inspect", mp,
+                                 typename ArgsTag::Headers{
+                                     {{"Content-Type", "application/json"}}}),
+                     std::logic_error);
         EXPECT_THROW(
             req.request("POST", "http://127.0.0.1:5000/multipart_inspect",
-                        typename ArgsTag::Headers{
-                            {{"Content-Length", "123"}}},
+                        typename ArgsTag::Headers{{{"Content-Length", "123"}}},
                         mp),
             std::logic_error);
         EXPECT_THROW(
-            req.request("POST", "http://127.0.0.1:5000/multipart_inspect", mp,
-                        typename ArgsTag::Headers{
-                            {{"transfer-encoding", "chunked"}}}),
+            req.request(
+                "POST", "http://127.0.0.1:5000/multipart_inspect", mp,
+                typename ArgsTag::Headers{{{"transfer-encoding", "chunked"}}}),
             std::logic_error);
 
         // Missing file throws, and request remains reusable afterwards
@@ -862,18 +868,18 @@ template <class RequestT, class ArgsTag> void runSharedMultipartSuite() {
         // Metadata injection rejected, and request remains reusable afterwards
         EXPECT_THROW(
             req.request("POST", "http://127.0.0.1:5000/multipart_inspect",
-                        typename ArgsTag::Multipart{typename ArgsTag::File{
-                            "bad\"name", binPath}}),
+                        typename ArgsTag::Multipart{
+                            typename ArgsTag::File{"bad\"name", binPath}}),
             std::invalid_argument);
 
         // Multipart combined with OnSse
         std::vector<SseEvent> events;
-        const auto sseResp = req.request(
-            "POST", "http://127.0.0.1:5000/sse", mp,
-            typename ArgsTag::OnSse{[&](const SseEvent &ev) {
-                events.push_back(ev);
-                return StreamControl::Continue;
-            }});
+        const auto sseResp =
+            req.request("POST", "http://127.0.0.1:5000/sse", mp,
+                        typename ArgsTag::OnSse{[&](const SseEvent &ev) {
+                            events.push_back(ev);
+                            return StreamControl::Continue;
+                        }});
         EXPECT_EQ(sseResp.status, 200);
         ASSERT_FALSE(events.empty());
         EXPECT_EQ(events.front().event, "start");
@@ -884,9 +890,9 @@ template <class RequestT, class ArgsTag> void runSharedMultipartSuite() {
         RequestT req;
         req.setHeader("Content-Type", "application/json");
         EXPECT_THROW(
-            req.request("POST", "http://127.0.0.1:5000/multipart_inspect",
-                        typename ArgsTag::Multipart{
-                            typename ArgsTag::Field{"k", "v"}}),
+            req.request(
+                "POST", "http://127.0.0.1:5000/multipart_inspect",
+                typename ArgsTag::Multipart{typename ArgsTag::Field{"k", "v"}}),
             std::logic_error);
     }
 
@@ -895,25 +901,33 @@ template <class RequestT, class ArgsTag> void runSharedMultipartSuite() {
 }
 
 struct CurlTag {
-    template <class... P>
-    using Multipart = CurlRequestArgs::Multipart<P...>;
+    template <class... P> using Multipart = CurlRequestArgs::Multipart<P...>;
     using Field = CurlRequestArgs::Field;
     using Fields = CurlRequestArgs::Fields;
     using File = CurlRequestArgs::File;
     using Files = CurlRequestArgs::Files;
+    using Memory = CurlRequestArgs::Memory;
     using Headers = CurlRequestArgs::Headers;
     using OnSse = CurlRequestArgs::OnSse;
+    using Json = CurlRequestArgs::Json;
+    using FollowRedirects = CurlRequestArgs::FollowRedirects;
+    using MaxResponseSize = CurlRequestArgs::MaxResponseSize;
+    using OnHeaders = CurlRequestArgs::OnHeaders;
 };
 
 struct PocoTag {
-    template <class... P>
-    using Multipart = PocoRequestArgs::Multipart<P...>;
+    template <class... P> using Multipart = PocoRequestArgs::Multipart<P...>;
     using Field = PocoRequestArgs::Field;
     using Fields = PocoRequestArgs::Fields;
     using File = PocoRequestArgs::File;
     using Files = PocoRequestArgs::Files;
+    using Memory = PocoRequestArgs::Memory;
     using Headers = PocoRequestArgs::Headers;
     using OnSse = PocoRequestArgs::OnSse;
+    using Json = PocoRequestArgs::Json;
+    using FollowRedirects = PocoRequestArgs::FollowRedirects;
+    using MaxResponseSize = PocoRequestArgs::MaxResponseSize;
+    using OnHeaders = PocoRequestArgs::OnHeaders;
 };
 } // namespace
 
@@ -923,4 +937,592 @@ TEST(StabilizationHttp, SharedMultipartIntegrityAndEdgeCasesCurl) {
 
 TEST(StabilizationHttp, SharedMultipartIntegrityAndEdgeCasesPoco) {
     runSharedMultipartSuite<PocoHttpRequest, PocoTag>();
+}
+
+TEST(StabilizationUnit, HeaderValidationCustomModifierAndRedirectHelpers) {
+    CurlHttpRequest curlReq;
+    EXPECT_THROW(curlReq.setHeader("", "1"), std::invalid_argument);
+    EXPECT_THROW(curlReq.setHeader("Bad Name", "1"), std::invalid_argument);
+    EXPECT_THROW(curlReq.setHeader("Bad:Name", "1"), std::invalid_argument);
+    EXPECT_THROW(curlReq.setHeader("X-Ok", "val\x01"), std::invalid_argument);
+
+    PocoHttpRequest pocoReq;
+    EXPECT_THROW(pocoReq.setHeader("", "1"), std::invalid_argument);
+    EXPECT_THROW(pocoReq.setHeader("Bad Name", "1"), std::invalid_argument);
+    EXPECT_THROW(pocoReq.setHeader("X-Ok", "val\r\n"), std::invalid_argument);
+
+    // Custom modifier calling setHeader("Content-Type", ...) must not bypass
+    // framing validation when combined with Multipart.
+    auto customContentType = [](auto &req) {
+        req.setHeader("Content-Type", "application/json");
+    };
+    EXPECT_THROW(curlReq.request("POST", "http://127.0.0.1:5000/post",
+                                 CurlRequestArgs::Multipart{
+                                     CurlRequestArgs::Field{"a", "1"}},
+                                 customContentType),
+                 std::logic_error);
+    EXPECT_THROW(pocoReq.request("POST", "http://127.0.0.1:5000/post",
+                                 PocoRequestArgs::Multipart{
+                                     PocoRequestArgs::Field{"a", "1"}},
+                                 customContentType),
+                 std::logic_error);
+
+    // Origin & redirect URL helpers
+    EXPECT_EQ(RequestDetail::parseOrigin("HTTPS://API.Example.com/v1"),
+              (RequestDetail::ParsedOrigin{"https", "api.example.com", 443}));
+    EXPECT_EQ(RequestDetail::parseOrigin("http://127.0.0.1:5000/a"),
+              (RequestDetail::ParsedOrigin{"http", "127.0.0.1", 5000}));
+    EXPECT_EQ(RequestDetail::resolveRedirectUrl(
+                  "https://api.example.com/v1/chat", "/v2/models"),
+              "https://api.example.com/v2/models");
+    EXPECT_TRUE(RequestDetail::isSensitiveHeader("Authorization"));
+    EXPECT_TRUE(RequestDetail::isSensitiveHeader("X-Api-Key"));
+    EXPECT_TRUE(RequestDetail::isSensitiveHeader("Cookie"));
+    EXPECT_FALSE(RequestDetail::isSensitiveHeader("Accept"));
+}
+
+namespace {
+template <class RequestT, class ArgsTag>
+void runSharedHeaderAndRedirectSuite() {
+    RequestT req;
+
+    // Repeated Set-Cookie headers preserved
+    const auto cookieResp =
+        req.request("GET", "http://127.0.0.1:5000/multi_cookie");
+    EXPECT_EQ(cookieResp.status, 200);
+    const auto cookies = cookieResp.headerValues("set-cookie");
+    ASSERT_EQ(cookies.size(), 2U);
+    EXPECT_EQ(cookies[0], "a=1; Path=/");
+    EXPECT_EQ(cookies[1], "b=2; HttpOnly");
+
+    // Redirects disabled by default
+    const auto noRedirResp = req.request(
+        "GET", "http://127.0.0.1:5000/redirect_to?code=302&target=/get");
+    EXPECT_EQ(noRedirResp.status, 302);
+
+    // Same-origin 302 POST -> GET drops body when FollowRedirects enabled
+    const auto redir302 = req.request(
+        "POST",
+        "http://127.0.0.1:5000/redirect_to?code=302&target=/echo_headers",
+        typename ArgsTag::FollowRedirects{true, 5},
+        typename ArgsTag::Json(std::string("{\"x\":1}")));
+    EXPECT_EQ(redir302.status, 200);
+    EXPECT_EQ(redir302.json()["method"], "GET");
+    EXPECT_EQ(redir302.json()["body"], "");
+
+    // Same-origin 307 POST preserves method & body
+    const auto redir307 = req.request(
+        "POST",
+        "http://127.0.0.1:5000/redirect_to?code=307&target=/echo_headers",
+        typename ArgsTag::FollowRedirects{true, 5},
+        typename ArgsTag::Json(std::string("{\"x\":1}")));
+    EXPECT_EQ(redir307.status, 200);
+    EXPECT_EQ(redir307.json()["method"], "POST");
+    EXPECT_EQ(redir307.json()["body"], "{\"x\":1}");
+
+    // Cross-origin redirect (127.0.0.1 -> localhost) strips sensitive headers
+    const auto crossRedir =
+        req.request("GET",
+                    "http://127.0.0.1:5000/redirect_to?code=302&target="
+                    "http://localhost:5000/echo_headers",
+                    typename ArgsTag::FollowRedirects{true, 5},
+                    typename ArgsTag::Headers{{
+                        {"Authorization", "Bearer secret-token"},
+                        {"Cookie", "session=xyz"},
+                        {"X-Api-Key", "sk-secret"},
+                        {"X-Custom-Safe", "hello"},
+                    }});
+    EXPECT_EQ(crossRedir.status, 200);
+    const auto hdrs = crossRedir.json()["headers"];
+    EXPECT_FALSE(hdrs.contains("Authorization"));
+    EXPECT_FALSE(hdrs.contains("Cookie"));
+    EXPECT_FALSE(hdrs.contains("X-Api-Key"));
+    EXPECT_EQ(hdrs["X-Custom-Safe"], "hello");
+
+    // Cross-origin 307 with body is blocked
+    EXPECT_THROW(
+        req.request("POST",
+                    "http://127.0.0.1:5000/redirect_to?code=307&target="
+                    "http://localhost:5000/echo_headers",
+                    typename ArgsTag::FollowRedirects{true, 5},
+                    typename ArgsTag::Json(std::string("{\"secret\":1}"))),
+        std::runtime_error);
+}
+} // namespace
+
+TEST(StabilizationHttp, SharedHeadersAndRedirectSecurityCurl) {
+    runSharedHeaderAndRedirectSuite<CurlHttpRequest, CurlTag>();
+}
+
+TEST(StabilizationHttp, SharedHeadersAndRedirectSecurityPoco) {
+    runSharedHeaderAndRedirectSuite<PocoHttpRequest, PocoTag>();
+}
+
+TEST(StabilizationUnit, RawDataByteConstraintsAndMemoryHelpers) {
+    // ByteLike concept prevents silent narrowing of larger integer types
+    static_assert(RequestBody::ByteLike<uint8_t>);
+    static_assert(RequestBody::ByteLike<std::byte>);
+    static_assert(RequestBody::ByteLike<char>);
+    static_assert(!RequestBody::ByteLike<int>);
+    static_assert(!RequestBody::ByteLike<uint32_t>);
+
+    const std::array<uint32_t, 2> ints{0x11223344U, 0x55667788U};
+    const auto asBytes = std::as_bytes(std::span{ints});
+    const CurlRequestArgs::RawData rawBytes{asBytes,
+                                            "application/octet-stream"};
+    EXPECT_EQ(rawBytes.body.size(), 8U);
+
+    // String literal with embedded NUL strips only the single trailing '\0'
+    const CurlRequestArgs::RawData embeddedNul{"A\0B",
+                                               "application/octet-stream"};
+    EXPECT_EQ(embeddedNul.body, std::string("A\0B", 3));
+
+    // Empty buffer
+    const CurlRequestArgs::RawData emptyRaw{std::vector<uint8_t>{}};
+    EXPECT_TRUE(emptyRaw.body.empty());
+
+    // RawData with own contentType conflicts with Headers{Content-Type}
+    CurlHttpRequest curlReq;
+    EXPECT_THROW(
+        curlReq.request(
+            "PUT", "http://127.0.0.1:5000/put",
+            CurlRequestArgs::RawData{std::string("hi"), "text/plain"},
+            CurlRequestArgs::Headers{{{"Content-Type", "application/json"}}}),
+        std::logic_error);
+
+    // RawData without own contentType allows Headers{Content-Type}
+    // (validated as non-conflicting at framing check)
+    const auto memFromStr =
+        RequestBody::Memory::from("doc", std::string_view("hello\0world", 11),
+                                  "doc.bin", "application/octet-stream");
+    EXPECT_EQ(memFromStr.name, "doc");
+    EXPECT_EQ(memFromStr.data.size(), 11U);
+    EXPECT_EQ(memFromStr.filename, "doc.bin");
+}
+
+namespace {
+template <class RequestT, class ArgsTag> void runSharedMemoryAndMethodsSuite() {
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / "cpprequests_mem_test";
+    std::filesystem::create_directories(tmpDir);
+    const std::filesystem::path emptyFile = tmpDir / "empty.bin";
+    const std::filesystem::path unicodeFile = tmpDir / "arquivo_ação.txt";
+    {
+        std::ofstream ofs(emptyFile, std::ios::binary | std::ios::trunc);
+    }
+    {
+        std::ofstream ofs(unicodeFile, std::ios::binary | std::ios::trunc);
+        ofs << "unicode-ok";
+    }
+
+    RequestT req;
+
+    // Multipart rejected on GET/DELETE before transfer
+    EXPECT_THROW(req.request("GET", "http://127.0.0.1:5000/multipart_inspect",
+                             typename ArgsTag::Multipart{
+                                 typename ArgsTag::Field{"k", "v"}}),
+                 std::logic_error);
+    EXPECT_THROW(
+        req.request(
+            "DELETE", "http://127.0.0.1:5000/multipart_inspect",
+            typename ArgsTag::Multipart{typename ArgsTag::Field{"k", "v"}}),
+        std::logic_error);
+
+    // Memory part (designated initializers) + empty field + empty file +
+    // unicode path
+    const std::vector<uint8_t> memBytes{'\x00', '\x01', 'M', 'E', 'M', '\x00'};
+    const std::string expectedMemSha =
+        "3a406bce8ca677128aab05fd1106b509645dff94c08940f9fd64b7cd390b596a";
+
+    for (const std::string method : {"POST", "PUT", "PATCH"}) {
+        const auto resp = req.request(
+            method, "http://127.0.0.1:5000/multipart_inspect",
+            typename ArgsTag::Multipart{
+                typename ArgsTag::Field{"empty_field", ""},
+                typename ArgsTag::Memory{
+                    .name = "mem_file",
+                    .data = memBytes,
+                    .filename = "image.png",
+                    .contentType = "image/png",
+                },
+                typename ArgsTag::File{.name = "empty_file", .path = emptyFile},
+                typename ArgsTag::File{.name = "uni_file", .path = unicodeFile},
+            });
+        ASSERT_EQ(resp.status, 200) << "Method: " << method;
+        const auto respJson = resp.json();
+        const auto &parts = respJson["parts"];
+        ASSERT_EQ(parts.size(), 4U);
+        EXPECT_EQ(parts[0]["name"], "empty_field");
+        EXPECT_EQ(parts[0]["value"], "");
+        EXPECT_EQ(parts[1]["name"], "mem_file");
+        EXPECT_EQ(parts[1]["filename"], "image.png");
+        EXPECT_EQ(parts[1]["content_type"], "image/png");
+        EXPECT_EQ(parts[1]["size"], 6);
+        EXPECT_EQ(parts[1]["sha256"], expectedMemSha);
+        EXPECT_EQ(parts[2]["name"], "empty_file");
+        EXPECT_EQ(parts[2]["size"], 0);
+        EXPECT_EQ(parts[3]["name"], "uni_file");
+        EXPECT_EQ(parts[3]["size"], 10);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+}
+} // namespace
+
+TEST(StabilizationHttp, SharedMemoryAndMultipartMethodsCurl) {
+    runSharedMemoryAndMethodsSuite<CurlHttpRequest, CurlTag>();
+}
+
+TEST(StabilizationHttp, SharedMemoryAndMultipartMethodsPoco) {
+    runSharedMemoryAndMethodsSuite<PocoHttpRequest, PocoTag>();
+}
+
+TEST(StabilizationHttp, CurlProxyWithCurlMultithreadAndTlsIsolation) {
+    using namespace CurlRequestArgs;
+
+    // 1. Ephemeral loopback HTTP proxy server (responds directly with request
+    // target)
+    const int listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(listenFd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    ASSERT_EQ(
+        ::bind(listenFd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+    ASSERT_EQ(::listen(listenFd, 4), 0);
+    socklen_t len = sizeof(addr);
+    ASSERT_EQ(
+        ::getsockname(listenFd, reinterpret_cast<sockaddr *>(&addr), &len), 0);
+    const int proxyPort = ntohs(addr.sin_port);
+
+    std::atomic<bool> stopProxy{false};
+    std::string capturedFirstLine;
+    std::jthread proxyThread([&](std::stop_token) {
+        while (!stopProxy.load()) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(listenFd, &rfds);
+            timeval tv{0, 50000};
+            if (::select(listenFd + 1, &rfds, nullptr, nullptr, &tv) <= 0) {
+                continue;
+            }
+            const int clientFd = ::accept(listenFd, nullptr, nullptr);
+            if (clientFd < 0) {
+                continue;
+            }
+            std::array<char, 4096> buf{};
+            const ssize_t n = ::recv(clientFd, buf.data(), buf.size(), 0);
+            if (n > 0) {
+                const std::string reqStr(buf.data(), static_cast<size_t>(n));
+                const auto eol = reqStr.find("\r\n");
+                capturedFirstLine = reqStr.substr(0, eol);
+                const std::string body = "{\"proxied\":true}";
+                const std::string resp =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    "Content-Length: " +
+                    std::to_string(body.size()) + "\r\n\r\n" + body;
+                (void)::send(clientFd, resp.data(), resp.size(), 0);
+            }
+            ::close(clientFd);
+        }
+    });
+
+    {
+        CurlHttpRequest req;
+        const auto resp = req.request(
+            "GET", "http://example.invalid/test",
+            Proxy{"http://127.0.0.1:" + std::to_string(proxyPort)},
+            WithCurl{[](CURL *handle) {
+                curl_easy_setopt(handle, CURLOPT_USERAGENT, "CppReqTest/1.0");
+            }});
+        EXPECT_EQ(resp.status, 200);
+        EXPECT_TRUE(resp.json()["proxied"].get<bool>());
+        EXPECT_NE(capturedFirstLine.find("http://example.invalid/test"),
+                  std::string::npos);
+
+        // Next request on same client must NOT retain Proxy or WithCurl
+        const auto directResp = req.request("GET", "http://127.0.0.1:5000/get");
+        EXPECT_EQ(directResp.status, 200);
+        EXPECT_FALSE(directResp.json()["headers"].contains("User-Agent") &&
+                     directResp.json()["headers"]["User-Agent"] ==
+                         "CppReqTest/1.0");
+
+        // Explicit Proxy{""} disables any proxy
+        const auto noProxyResp =
+            req.request("GET", "http://127.0.0.1:5000/get", Proxy{""});
+        EXPECT_EQ(noProxyResp.status, 200);
+    }
+
+    stopProxy.store(true);
+    proxyThread.join();
+    ::close(listenFd);
+
+    // 2. TLS CaInfo + VerifySsl isolation against local self-signed HTTPS
+    // server
+    const std::filesystem::path tlsDir =
+        std::filesystem::temp_directory_path() / "cpprequests_tls_test";
+    std::filesystem::create_directories(tlsDir);
+    const std::filesystem::path certFile = tlsDir / "cert.pem";
+    const std::filesystem::path keyFile = tlsDir / "key.pem";
+    const std::filesystem::path portFile = tlsDir / "port.txt";
+
+    const std::string genCmd =
+        "openssl req -x509 -newkey rsa:2048 -nodes -keyout \"" +
+        keyFile.string() + "\" -out \"" + certFile.string() +
+        "\" -days 1 -subj \"/CN=127.0.0.1\" "
+        "-addext \"subjectAltName=IP:127.0.0.1\" >/dev/null 2>&1";
+    ASSERT_EQ(std::system(genCmd.c_str()), 0);
+
+    const std::filesystem::path pyScript = tlsDir / "tls_server.py";
+    {
+        std::ofstream ofs(pyScript);
+        ofs << "import http.server, ssl, sys\n"
+            << "class H(http.server.BaseHTTPRequestHandler):\n"
+            << "    def do_GET(self):\n"
+            << "        self.send_response(200)\n"
+            << "        self.send_header('Content-Length', '2')\n"
+            << "        self.end_headers()\n"
+            << "        self.wfile.write(b'ok')\n"
+            << "    def log_message(self, *args): pass\n"
+            << "srv = http.server.HTTPServer(('127.0.0.1', 0), H)\n"
+            << "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n"
+            << "ctx.load_cert_chain(sys.argv[1], sys.argv[2])\n"
+            << "srv.socket = ctx.wrap_socket(srv.socket, server_side=True)\n"
+            << "with open(sys.argv[3], 'w') as f: "
+               "f.write(str(srv.server_address[1]))\n"
+            << "srv.serve_forever()\n";
+    }
+    const std::string srvCmd =
+        "python3 \"" + pyScript.string() + "\" \"" + certFile.string() +
+        "\" \"" + keyFile.string() + "\" \"" + portFile.string() +
+        "\" & echo $! > \"" + (tlsDir / "pid.txt").string() + "\"";
+    ASSERT_EQ(std::system(srvCmd.c_str()), 0);
+
+    int tlsPort = 0;
+    for (int i = 0; i < 50; ++i) {
+        if (std::filesystem::exists(portFile)) {
+            std::ifstream ifs(portFile);
+            if (ifs >> tlsPort && tlsPort > 0) {
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_GT(tlsPort, 0);
+    const std::string tlsUrl =
+        "https://127.0.0.1:" + std::to_string(tlsPort) + "/";
+
+    {
+        CurlHttpRequest tlsReq;
+        // Default VerifySsl(true) without CaInfo rejects self-signed cert
+        EXPECT_THROW(tlsReq.request("GET", tlsUrl), CurlError);
+
+        // CaInfo succeeds
+        const auto okResp = tlsReq.request("GET", tlsUrl, CaInfo{certFile});
+        EXPECT_EQ(okResp.status, 200);
+        EXPECT_EQ(okResp.text, "ok");
+
+        // VerifySsl{false} succeeds for that request only
+        const auto insecureResp =
+            tlsReq.request("GET", tlsUrl, VerifySsl{false});
+        EXPECT_EQ(insecureResp.status, 200);
+
+        // Next request on same client restores VerifySsl(true) and rejects
+        EXPECT_THROW(tlsReq.request("GET", tlsUrl), CurlError);
+    }
+
+    // 3. Independent CurlHttpRequest instances in concurrent threads
+    {
+        std::atomic<int> okCount{0};
+        std::jthread t1([&]() {
+            CurlHttpRequest r1;
+            if (r1.request("GET", "http://127.0.0.1:5000/get").status == 200) {
+                okCount.fetch_add(1);
+            }
+        });
+        std::jthread t2([&]() {
+            CurlHttpRequest r2;
+            if (r2.request("GET", "http://127.0.0.1:5000/get").status == 200) {
+                okCount.fetch_add(1);
+            }
+        });
+        t1.join();
+        t2.join();
+        EXPECT_EQ(okCount.load(), 2);
+    }
+
+    if (std::filesystem::exists(tlsDir / "pid.txt")) {
+        std::ifstream pfs(tlsDir / "pid.txt");
+        long pid = 0;
+        if (pfs >> pid && pid > 0) {
+            const std::string killCmd =
+                "kill " + std::to_string(pid) + " 2>/dev/null || true";
+            (void)std::system(killCmd.c_str());
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(tlsDir, ec);
+}
+
+TEST(StabilizationUnit, RetryAfterParsingAndSystematicSseFragmentation) {
+    EXPECT_EQ(RequestDetail::parseRetryAfter("120"), std::chrono::seconds(120));
+    EXPECT_EQ(RequestDetail::parseRetryAfter("  0  "), std::chrono::seconds(0));
+    EXPECT_EQ(RequestDetail::parseRetryAfter("Wed, 21 Oct 2015 07:28:00 GMT"),
+              std::chrono::seconds(0));
+    EXPECT_FALSE(RequestDetail::parseRetryAfter("").has_value());
+    EXPECT_FALSE(RequestDetail::parseRetryAfter("not-a-date").has_value());
+
+    const std::string payload = "\xEF\xBB\xBF: keepalive\r\n"
+                                "event: delta\r\n"
+                                "id: 42\r\n"
+                                "retry: 500\r\n"
+                                "data: line1\r"
+                                "data: line2\n\r\n"
+                                "data: [DONE]\n\n";
+
+    // Systematic split at every possible byte boundary
+    for (std::size_t split = 0; split <= payload.size(); ++split) {
+        std::vector<SseEvent> events;
+        SseParser parser([&](const SseEvent &ev) {
+            events.push_back(ev);
+            return StreamControl::Continue;
+        });
+        ASSERT_EQ(parser.feed(std::string_view(payload).substr(0, split)),
+                  StreamControl::Continue);
+        ASSERT_EQ(parser.feed(std::string_view(payload).substr(split)),
+                  StreamControl::Continue);
+        ASSERT_EQ(events.size(), 2U) << "split=" << split;
+        EXPECT_EQ(events[0].event, "delta");
+        EXPECT_EQ(events[0].id, "42");
+        EXPECT_EQ(events[0].data, "line1\nline2");
+        EXPECT_EQ(events[0].retryMs, 500);
+        EXPECT_EQ(events[1].event, "message");
+        EXPECT_EQ(events[1].data, "[DONE]");
+    }
+}
+
+namespace {
+template <class RequestT, class ArgsTag> void runSharedErrorsAndLimitsSuite() {
+    RequestT req;
+
+    // 429 with Retry-After
+    const auto rateResp =
+        req.request("GET", "http://127.0.0.1:5000/rate_limit");
+    EXPECT_EQ(rateResp.status, 429);
+    EXPECT_FALSE(rateResp.ok());
+    ASSERT_TRUE(rateResp.retryAfter().has_value());
+    EXPECT_EQ(*rateResp.retryAfter(), std::chrono::seconds(5));
+
+    // MaxResponseSize rejects oversized response and keeps client reusable
+    EXPECT_THROW(req.request("GET", "http://127.0.0.1:5000/get",
+                             typename ArgsTag::MaxResponseSize{10}),
+                 std::runtime_error);
+    EXPECT_EQ(req.request("GET", "http://127.0.0.1:5000/get").status, 200);
+
+    // OnHeaders receives status and headers
+    int hdrStatus = 0;
+    std::string hdrCtype;
+    const auto hdrResp = req.request(
+        "GET", "http://127.0.0.1:5000/get",
+        typename ArgsTag::OnHeaders{
+            [&](int status, const std::map<std::string, std::string> &headers) {
+                hdrStatus = status;
+                for (const auto &[k, v] : headers) {
+                    if (RequestDetail::equalsIgnoreCase(k, "Content-Type")) {
+                        hdrCtype = v;
+                    }
+                }
+            }});
+    EXPECT_EQ(hdrResp.status, 200);
+    EXPECT_EQ(hdrStatus, 200);
+    EXPECT_NE(hdrCtype.find("application/json"), std::string::npos);
+}
+} // namespace
+
+TEST(StabilizationHttp, SharedErrorsRetryAfterAndLimitsCurl) {
+    runSharedErrorsAndLimitsSuite<CurlHttpRequest, CurlTag>();
+
+    // Verify structured CurlError categories (Connection & Cancelled)
+    CurlHttpRequest req;
+    try {
+        req.request("GET", "http://127.0.0.1:1/");
+        FAIL() << "Expected CurlError";
+    } catch (const CurlError &ex) {
+        EXPECT_EQ(ex.category(), TransportErrorCategory::Connection);
+    }
+
+    std::stop_source stop;
+    stop.request_stop();
+    try {
+        req.request("GET", "http://127.0.0.1:5000/get",
+                    CurlRequestArgs::StopToken{stop.get_token()});
+        FAIL() << "Expected CurlError";
+    } catch (const CurlError &ex) {
+        EXPECT_EQ(ex.category(), TransportErrorCategory::Cancelled);
+    }
+}
+
+TEST(StabilizationHttp, SharedErrorsRetryAfterAndLimitsPoco) {
+    runSharedErrorsAndLimitsSuite<PocoHttpRequest, PocoTag>();
+}
+
+TEST(StabilizationHttp, OpenAiTransportExperimentalIntegration) {
+    using namespace RequestArgs;
+    using namespace std::chrono_literals;
+
+    HttpRequest client;
+    const std::map<std::string, std::string> authHeaders{
+        {"Authorization", "Bearer sk-test-key"},
+    };
+
+    // 1. Embeddings JSON request
+    const auto embResp = client.request(
+        "POST", "http://127.0.0.1:5000/v1/embeddings", Headers{authHeaders},
+        Json(nlohmann::json{{"model", "text-embedding-3-small"},
+                            {"input", "hello"}}),
+        ConnectTimeout{5s}, Timeout{10s});
+    EXPECT_EQ(embResp.status, 200);
+    EXPECT_EQ(embResp.json()["model"], "text-embedding-3-small");
+
+    // 2. Chat Completions SSE streaming with StopToken + IdleTimeout
+    std::stop_source stop;
+    std::string assembled;
+    bool sawDone = false;
+    const auto sseResp = client.request(
+        "POST", "http://127.0.0.1:5000/v1/chat/completions",
+        Headers{{{"Authorization", "Bearer sk-test-key"},
+                 {"Accept", "text/event-stream"}}},
+        Json(nlohmann::json{{"model", "gpt-4o-mini"}, {"stream", true}}),
+        ConnectTimeout{5s}, IdleTimeout{10s}, Timeout{0s},
+        StopToken{stop.get_token()}, OnSse{[&](const SseEvent &ev) {
+            if (ev.data == "[DONE]") {
+                sawDone = true;
+                return StreamControl::Continue;
+            }
+            const auto chunk = nlohmann::json::parse(ev.data);
+            assembled +=
+                chunk["choices"][0]["delta"]["content"].get<std::string>();
+            return StreamControl::Continue;
+        }});
+    EXPECT_EQ(sseResp.status, 200);
+    EXPECT_TRUE(sawDone);
+    EXPECT_EQ(assembled, "Olá mundo");
+
+    // 3. Multipart upload from Memory + incremental SSE response
+    const auto audioBytes = Memory::from("file", std::string("fake-wav-bytes"),
+                                         "audio.wav", "audio/wav");
+    std::vector<std::string> uploadEvents;
+    const auto mpSseResp = client.request(
+        "POST", "http://127.0.0.1:5000/v1/files?stream=1", Headers{authHeaders},
+        Multipart{Field{"purpose", "assistants"}, audioBytes},
+        OnSse{[&](const SseEvent &ev) {
+            uploadEvents.push_back(ev.data);
+            return StreamControl::Continue;
+        }});
+    EXPECT_EQ(mpSseResp.status, 200);
+    ASSERT_EQ(uploadEvents.size(), 2U);
+    EXPECT_EQ(nlohmann::json::parse(uploadEvents[0])["bytes"], 14);
+    EXPECT_EQ(uploadEvents[1], "[DONE]");
 }

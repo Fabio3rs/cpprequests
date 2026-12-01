@@ -2,14 +2,18 @@
 #include "RequestBody.hpp"
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <concepts>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iomanip>
 #include <map>
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -17,6 +21,19 @@
 #include <utility>
 
 enum class StreamControl { Continue, Stop };
+
+enum class TransportErrorCategory {
+    None,
+    Dns,
+    Connection,
+    Timeout,
+    Cancelled,
+    Tls,
+    ReadWrite,
+    Protocol,
+    Callback,
+    Unknown,
+};
 
 namespace RequestDetail {
 template <class Fn>
@@ -87,6 +104,63 @@ inline bool isEventStreamContentType(std::string_view contentType) {
                                  std::tolower(static_cast<unsigned char>(b));
                       });
 }
+
+inline std::optional<std::chrono::seconds>
+parseRetryAfter(std::string_view value) {
+    while (!value.empty() &&
+           std::isspace(static_cast<unsigned char>(value.front()))) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() &&
+           std::isspace(static_cast<unsigned char>(value.back()))) {
+        value.remove_suffix(1);
+    }
+    if (value.empty()) {
+        return std::nullopt;
+    }
+
+    bool allDigits = true;
+    for (char ch : value) {
+        if (!std::isdigit(static_cast<unsigned char>(ch))) {
+            allDigits = false;
+            break;
+        }
+    }
+    if (allDigits) {
+        try {
+            const long long secs = std::stoll(std::string(value));
+            if (secs < 0) {
+                return std::nullopt;
+            }
+            return std::chrono::seconds(secs);
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    // IMF-fixdate / RFC 1123: "Wed, 21 Oct 2015 07:28:00 GMT"
+    std::tm tm{};
+    std::istringstream iss{std::string(value)};
+    iss.imbue(std::locale::classic());
+    iss >> std::get_time(&tm, "%a, %d %b %Y %H:%M:%S GMT");
+    if (iss.fail()) {
+        return std::nullopt;
+    }
+#if defined(_WIN32)
+    const std::time_t targetTime = _mkgmtime(&tm);
+#else
+    const std::time_t targetTime = ::timegm(&tm);
+#endif
+    if (targetTime == static_cast<std::time_t>(-1)) {
+        return std::nullopt;
+    }
+    const auto targetTp = std::chrono::system_clock::from_time_t(targetTime);
+    const auto nowTp = std::chrono::system_clock::now();
+    if (targetTp <= nowTp) {
+        return std::chrono::seconds(0);
+    }
+    return std::chrono::duration_cast<std::chrono::seconds>(targetTp - nowTp);
+}
 } // namespace RequestDetail
 
 #ifdef CPPREQUEST_ENABLE_NLOHMANN_JSON
@@ -96,10 +170,34 @@ inline bool isEventStreamContentType(std::string_view contentType) {
 struct HttpResponse {
     int status{0};
     std::map<std::string, std::string> headers;
+    std::vector<std::pair<std::string, std::string>> rawHeaders;
     std::string text;
     bool stoppedByCallback{false};
+    bool partial{false};
 
     bool ok() const { return status >= 200 && status < 300; }
+
+    std::optional<std::chrono::seconds> retryAfter() const {
+        if (auto h = header("Retry-After")) {
+            return RequestDetail::parseRetryAfter(*h);
+        }
+        return std::nullopt;
+    }
+
+    std::vector<std::string> headerValues(std::string_view key) const {
+        std::vector<std::string> values;
+        for (const auto &kv : rawHeaders) {
+            if (RequestDetail::equalsIgnoreCase(kv.first, key)) {
+                values.push_back(kv.second);
+            }
+        }
+        if (values.empty()) {
+            if (auto single = header(std::string(key))) {
+                values.push_back(*single);
+            }
+        }
+        return values;
+    }
 
     std::optional<std::string> header(const std::string &key) const {
         auto it = headers.find(key);
