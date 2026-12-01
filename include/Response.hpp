@@ -77,8 +77,12 @@ makeStreamWriter(std::ostream &out) {
     };
 }
 
-inline std::function<StreamControl(std::string_view)>
-makeFileWriter(const std::filesystem::path &path) {
+struct FileWriterCallbacks {
+    std::function<StreamControl(std::string_view)> onData;
+    std::function<void()> onFinalize;
+};
+
+inline FileWriterCallbacks makeFileWriter(const std::filesystem::path &path) {
     struct State {
         std::filesystem::path filePath;
         std::ofstream file;
@@ -95,9 +99,20 @@ makeFileWriter(const std::filesystem::path &path) {
                 opened = true;
             }
         }
+
+        void finalize() {
+            ensureOpen();
+            file.flush();
+            file.close();
+            if (!file) {
+                throw std::runtime_error("Failed to flush/close output file: " +
+                                         filePath.string());
+            }
+        }
     };
     auto state = std::make_shared<State>(State{path, {}, false});
-    return [state](std::string_view chunk) -> StreamControl {
+    FileWriterCallbacks cb;
+    cb.onData = [state](std::string_view chunk) -> StreamControl {
         state->ensureOpen();
         if (!chunk.empty()) {
             state->file.write(chunk.data(),
@@ -110,6 +125,8 @@ makeFileWriter(const std::filesystem::path &path) {
         }
         return StreamControl::Continue;
     };
+    cb.onFinalize = [state]() { state->finalize(); };
+    return cb;
 }
 
 inline bool isEventStreamContentType(std::string_view contentType) {

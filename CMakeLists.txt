@@ -13,14 +13,6 @@ option(CPPREQUESTS_BUILD_EXAMPLES "Build example executable" ${CPPREQUESTS_IS_TO
 option(CPPREQUESTS_ENABLE_POCO "Enable optional POCO backend" ON)
 option(CPPREQUESTS_ENABLE_JSON "Enable optional nlohmann_json support" ON)
 
-# Backward-compatible aliases if legacy cache variables are passed explicitly.
-if(DEFINED ENABLE_TESTS)
-    set(CPPREQUESTS_BUILD_TESTS "${ENABLE_TESTS}")
-endif()
-if(DEFINED ENABLE_SANITIZERS)
-    set(CPPREQUESTS_ENABLE_SANITIZERS "${ENABLE_SANITIZERS}")
-endif()
-
 set(CPPREQUESTS_WARN_FLAGS "")
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     set(CPPREQUESTS_WARN_FLAGS -Wall -Werror -Wextra -Wformat-security -Wconversion -Wsign-conversion)

@@ -1,5 +1,6 @@
 set(CPPREQUESTS_TEST_SOURCES
     test.cpp
+    test_sse_and_core.cpp
 )
 
 if(NLOHMANN_JSON_AVAILABLE)

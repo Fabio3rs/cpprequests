@@ -293,7 +293,8 @@ size_t CurlHttpRequest::writeCallback(char *buffer, size_t size, size_t nmemb,
             }
         }
         if (ctx->followRedirects && ctx->responseCode &&
-            RequestDetail::isRedirectStatus(*ctx->responseCode)) {
+            RequestDetail::isRedirectStatus(*ctx->responseCode) &&
+            ctx->hasLocationHeader) {
             return total;
         }
         if (ctx->onHeaders && !ctx->onHeadersFired) {
@@ -330,6 +331,7 @@ size_t CurlHttpRequest::headerCallback(char *buffer, size_t size, size_t nmemb,
         if (line.rfind("HTTP/", 0) == 0) {
             ctx->responseHeaders.clear();
             ctx->rawResponseHeaders.clear();
+            ctx->hasLocationHeader = false;
             return total;
         }
         size_t pos = line.find(':');
@@ -348,6 +350,10 @@ size_t CurlHttpRequest::headerCallback(char *buffer, size_t size, size_t nmemb,
             trim(key);
             trim(value);
             if (!key.empty()) {
+                if (RequestDetail::equalsIgnoreCase(key, "Location") &&
+                    !value.empty()) {
+                    ctx->hasLocationHeader = true;
+                }
                 ctx->responseHeaders[key] = value;
                 ctx->rawResponseHeaders.emplace_back(std::move(key),
                                                      std::move(value));

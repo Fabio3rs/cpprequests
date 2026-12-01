@@ -240,6 +240,7 @@ class PocoHttpRequest {
                     self.inRequest = true;
                     self.activeOnData = nullptr;
                     self.activeOnHeaders = nullptr;
+                    self.activeOnStreamComplete = nullptr;
                     self.activeMaxResponseSize = 0;
                     self.activeMultipart.reset();
                     self.bodyKind = RequestBody::BodyKind::None;
@@ -255,6 +256,7 @@ class PocoHttpRequest {
                     self.inRequest = false;
                     self.activeOnData = nullptr;
                     self.activeOnHeaders = nullptr;
+                    self.activeOnStreamComplete = nullptr;
                     self.activeMaxResponseSize = 0;
                     self.activeMultipart.reset();
                     self.bodyKind = RequestBody::BodyKind::None;
@@ -414,11 +416,19 @@ class PocoHttpRequest {
                             sessionScheme.clear();
                         }
                     }
-                } else if (willRedirect || activeMaxResponseSize == 0) {
-                    Poco::StreamCopier::copyToString(is, responseBody);
-                    if (willRedirect) {
-                        responseBody.clear();
+                    if (!stoppedByCallback && activeOnStreamComplete) {
+                        activeOnStreamComplete();
                     }
+                } else if (willRedirect) {
+                    std::array<char, 8192> discardBuf{};
+                    while (
+                        is.read(discardBuf.data(), static_cast<std::streamsize>(
+                                                       discardBuf.size())) ||
+                        is.gcount() > 0) {
+                    }
+                    responseBody.clear();
+                } else if (activeMaxResponseSize == 0) {
+                    Poco::StreamCopier::copyToString(is, responseBody);
                 } else {
                     std::array<char, 8192> buf{};
                     while (is.read(buf.data(),
@@ -616,6 +626,7 @@ class PocoHttpRequest {
     std::function<StreamControl(std::string_view)> activeOnData;
     std::function<void(int, const std::map<std::string, std::string> &)>
         activeOnHeaders;
+    std::function<void()> activeOnStreamComplete;
     std::size_t activeMaxResponseSize = 0;
 
     int responseCode = 0;
@@ -1126,7 +1137,9 @@ struct SaveToFile {
         : path(std::move(filePath)) {}
 
     void operator()(PocoHttpRequest &request) const {
-        request.activeOnData = RequestDetail::makeFileWriter(path);
+        auto writer = RequestDetail::makeFileWriter(path);
+        request.activeOnData = std::move(writer.onData);
+        request.activeOnStreamComplete = std::move(writer.onFinalize);
     }
 
     void operator()(PocoHttpRequest & /*unused*/,

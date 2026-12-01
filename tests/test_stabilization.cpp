@@ -1028,6 +1028,80 @@ TEST(StabilizationUnit, HeaderValidationCustomModifierAndRedirectHelpers) {
 
 #if !defined(_WIN32)
 namespace {
+struct SocketGuard {
+    int fd{-1};
+    SocketGuard() = default;
+    explicit SocketGuard(int f) : fd(f) {}
+    ~SocketGuard() noexcept {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+    SocketGuard(const SocketGuard &) = delete;
+    SocketGuard &operator=(const SocketGuard &) = delete;
+};
+
+class LoopbackSocketServer {
+  public:
+    template <class Handler> explicit LoopbackSocketServer(Handler handler) {
+        listenFd_.fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (listenFd_.fd < 0) {
+            throw std::runtime_error("socket() failed");
+        }
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(listenFd_.fd, reinterpret_cast<sockaddr *>(&addr),
+                   sizeof(addr)) != 0 ||
+            ::listen(listenFd_.fd, 4) != 0) {
+            throw std::runtime_error("bind/listen failed");
+        }
+        socklen_t len = sizeof(addr);
+        if (::getsockname(listenFd_.fd, reinterpret_cast<sockaddr *>(&addr),
+                          &len) != 0) {
+            throw std::runtime_error("getsockname failed");
+        }
+        port_ = ntohs(addr.sin_port);
+        worker_ = std::jthread([this, h = std::move(handler)](
+                                   std::stop_token stop) mutable {
+            while (!stop.stop_requested()) {
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(listenFd_.fd, &rfds);
+                timeval tv{0, 50000};
+                if (::select(listenFd_.fd + 1, &rfds, nullptr, nullptr, &tv) <=
+                    0) {
+                    continue;
+                }
+                SocketGuard client(::accept(listenFd_.fd, nullptr, nullptr));
+                if (client.fd < 0) {
+                    continue;
+                }
+                timeval rcvTimeout{2, 0};
+                (void)::setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO,
+                                   &rcvTimeout, sizeof(rcvTimeout));
+                std::array<char, 4096> buf{};
+                const ssize_t n = ::recv(client.fd, buf.data(), buf.size(), 0);
+                if (n > 0) {
+                    const std::string resp =
+                        h(std::string_view(buf.data(), static_cast<size_t>(n)));
+                    if (!resp.empty()) {
+                        (void)::send(client.fd, resp.data(), resp.size(), 0);
+                    }
+                }
+            }
+        });
+    }
+
+    int port() const noexcept { return port_; }
+
+  private:
+    SocketGuard listenFd_;
+    int port_{0};
+    std::jthread worker_;
+};
+
 template <class RequestT, class ArgsTag>
 void runSharedHeaderAndRedirectSuite() {
     RequestT req;
@@ -1067,62 +1141,25 @@ void runSharedHeaderAndRedirectSuite() {
     EXPECT_EQ(redir307.json()["body"], "{\"x\":1}");
 
     // Second loopback origin on 127.0.0.1:<portB> (avoids localhost ::1 issues)
-    const int listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
-    ASSERT_GE(listenFd, 0);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    ASSERT_EQ(
-        ::bind(listenFd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
-    ASSERT_EQ(::listen(listenFd, 4), 0);
-    socklen_t len = sizeof(addr);
-    ASSERT_EQ(
-        ::getsockname(listenFd, reinterpret_cast<sockaddr *>(&addr), &len), 0);
-    const int portB = ntohs(addr.sin_port);
-
-    std::atomic<bool> stopSrv{false};
-    std::jthread srvThread([&](std::stop_token) {
-        while (!stopSrv.load()) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(listenFd, &rfds);
-            timeval tv{0, 50000};
-            if (::select(listenFd + 1, &rfds, nullptr, nullptr, &tv) <= 0) {
-                continue;
-            }
-            const int clientFd = ::accept(listenFd, nullptr, nullptr);
-            if (clientFd < 0) {
-                continue;
-            }
-            std::array<char, 4096> buf{};
-            const ssize_t n = ::recv(clientFd, buf.data(), buf.size(), 0);
-            if (n > 0) {
-                const std::string raw(buf.data(), static_cast<size_t>(n));
-                const bool hasAuth =
-                    raw.find("Authorization:") != std::string::npos;
-                const bool hasCookie = raw.find("Cookie:") != std::string::npos;
-                const bool hasApiKey =
-                    raw.find("X-Api-Key:") != std::string::npos;
-                const bool hasSafe =
-                    raw.find("X-Custom-Safe: hello") != std::string::npos;
-                const std::string body =
-                    std::string("{\"auth\":") + (hasAuth ? "true" : "false") +
-                    ",\"cookie\":" + (hasCookie ? "true" : "false") +
-                    ",\"api_key\":" + (hasApiKey ? "true" : "false") +
-                    ",\"safe\":" + (hasSafe ? "true" : "false") + "}";
-                const std::string resp =
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                    "Content-Length: " +
-                    std::to_string(body.size()) + "\r\n\r\n" + body;
-                (void)::send(clientFd, resp.data(), resp.size(), 0);
-            }
-            ::close(clientFd);
-        }
+    LoopbackSocketServer srvB([](std::string_view raw) -> std::string {
+        const bool hasAuth =
+            raw.find("Authorization:") != std::string_view::npos;
+        const bool hasCookie = raw.find("Cookie:") != std::string_view::npos;
+        const bool hasApiKey = raw.find("X-Api-Key:") != std::string_view::npos;
+        const bool hasSafe =
+            raw.find("X-Custom-Safe: hello") != std::string_view::npos;
+        const std::string body =
+            std::string("{\"auth\":") + (hasAuth ? "true" : "false") +
+            ",\"cookie\":" + (hasCookie ? "true" : "false") +
+            ",\"api_key\":" + (hasApiKey ? "true" : "false") +
+            ",\"safe\":" + (hasSafe ? "true" : "false") + "}";
+        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+               "Content-Length: " +
+               std::to_string(body.size()) + "\r\n\r\n" + body;
     });
 
     const std::string targetOriginB =
-        "http://127.0.0.1:" + std::to_string(portB) + "/echo";
+        "http://127.0.0.1:" + std::to_string(srvB.port()) + "/echo";
 
     // Cross-origin redirect blocked by default when allowCrossOrigin == false
     EXPECT_THROW(
@@ -1165,10 +1202,6 @@ void runSharedHeaderAndRedirectSuite() {
                     typename ArgsTag::FollowRedirects{true, 5, true},
                     typename ArgsTag::Json(std::string("{\"secret\":1}"))),
         std::runtime_error);
-
-    stopSrv.store(true);
-    srvThread.join();
-    ::close(listenFd);
 }
 } // namespace
 
@@ -1183,6 +1216,17 @@ TEST(StabilizationHttp, SharedHeadersAndRedirectSecurityCurl) {
         CurlRequestArgs::FollowRedirects{true, 5});
     EXPECT_EQ(resp.status, 200);
     EXPECT_FALSE(resp.json()["params"].contains("access_token"));
+
+    // 302 without Location header must preserve body in Curl
+    LoopbackSocketServer noLocSrv([](std::string_view) {
+        return std::string(
+            "HTTP/1.1 302 Found\r\nContent-Length: 9\r\n\r\nkept-body");
+    });
+    const auto noLocResp = req.request(
+        "GET", "http://127.0.0.1:" + std::to_string(noLocSrv.port()) + "/",
+        CurlRequestArgs::FollowRedirects{true, 5});
+    EXPECT_EQ(noLocResp.status, 302);
+    EXPECT_EQ(noLocResp.text, "kept-body");
 }
 
 #ifdef CPPREQUESTS_HAS_POCO
@@ -1320,57 +1364,21 @@ TEST(StabilizationHttp, CurlProxyWithCurlMultithreadAndTlsIsolation) {
 
     // 1. Ephemeral loopback HTTP proxy server (responds directly with request
     // target)
-    const int listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
-    ASSERT_GE(listenFd, 0);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    ASSERT_EQ(
-        ::bind(listenFd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
-    ASSERT_EQ(::listen(listenFd, 4), 0);
-    socklen_t len = sizeof(addr);
-    ASSERT_EQ(
-        ::getsockname(listenFd, reinterpret_cast<sockaddr *>(&addr), &len), 0);
-    const int proxyPort = ntohs(addr.sin_port);
-
-    std::atomic<bool> stopProxy{false};
     std::string capturedFirstLine;
-    std::jthread proxyThread([&](std::stop_token) {
-        while (!stopProxy.load()) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(listenFd, &rfds);
-            timeval tv{0, 50000};
-            if (::select(listenFd + 1, &rfds, nullptr, nullptr, &tv) <= 0) {
-                continue;
-            }
-            const int clientFd = ::accept(listenFd, nullptr, nullptr);
-            if (clientFd < 0) {
-                continue;
-            }
-            std::array<char, 4096> buf{};
-            const ssize_t n = ::recv(clientFd, buf.data(), buf.size(), 0);
-            if (n > 0) {
-                const std::string reqStr(buf.data(), static_cast<size_t>(n));
-                const auto eol = reqStr.find("\r\n");
-                capturedFirstLine = reqStr.substr(0, eol);
-                const std::string body = "{\"proxied\":true}";
-                const std::string resp =
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                    "Content-Length: " +
-                    std::to_string(body.size()) + "\r\n\r\n" + body;
-                (void)::send(clientFd, resp.data(), resp.size(), 0);
-            }
-            ::close(clientFd);
-        }
-    });
-
     {
+        LoopbackSocketServer proxySrv([&](std::string_view reqStr) {
+            const auto eol = reqStr.find("\r\n");
+            capturedFirstLine = std::string(reqStr.substr(0, eol));
+            const std::string body = "{\"proxied\":true}";
+            return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                   "Content-Length: " +
+                   std::to_string(body.size()) + "\r\n\r\n" + body;
+        });
+
         CurlHttpRequest req;
         const auto resp = req.request(
             "GET", "http://example.invalid/test",
-            Proxy{"http://127.0.0.1:" + std::to_string(proxyPort)},
+            Proxy{"http://127.0.0.1:" + std::to_string(proxySrv.port())},
             WithCurl{[](CURL *handle) {
                 curl_easy_setopt(handle, CURLOPT_USERAGENT, "CppReqTest/1.0");
             }});
@@ -1391,10 +1399,6 @@ TEST(StabilizationHttp, CurlProxyWithCurlMultithreadAndTlsIsolation) {
             req.request("GET", "http://127.0.0.1:5000/get", Proxy{""});
         EXPECT_EQ(noProxyResp.status, 200);
     }
-
-    stopProxy.store(true);
-    proxyThread.join();
-    ::close(listenFd);
 
     // 2. TLS CaInfo + VerifySsl isolation against local self-signed HTTPS
     // server

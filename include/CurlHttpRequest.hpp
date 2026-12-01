@@ -428,6 +428,8 @@ class CurlHttpRequest {
                                      {},
                                      {},
                                      {},
+                                     {},
+                                     false,
                                      false,
                                      false,
                                      false,
@@ -569,8 +571,8 @@ class CurlHttpRequest {
                             CURLE_TOO_MANY_REDIRECTS,
                             "cURL error: Maximum redirect limit exceeded");
                     }
-                    const auto redir =
-                        CurlDetail::resolveAndInspectRedirect(hopUrl, *locOpt);
+                    const auto redir = CurlDetail::resolveAndInspectRedirect(
+                        currentUrl, *locOpt);
                     const bool hadBody =
                         (bodyKind != RequestBody::BodyKind::None);
                     const auto decision = RequestDetail::evaluateRedirectPolicy(
@@ -604,6 +606,10 @@ class CurlHttpRequest {
                         transfer.stoppedByCallback = true;
                     }
                 }
+                if (res == CURLE_OK && !transfer.stoppedByCallback &&
+                    transfer.onStreamComplete) {
+                    transfer.onStreamComplete();
+                }
                 stoppedByCallback = transfer.stoppedByCallback;
                 res = CURLE_OK;
                 break;
@@ -614,8 +620,11 @@ class CurlHttpRequest {
                 responseBody.size() > kMaxErrorBody
                     ? responseBody.substr(0, kMaxErrorBody)
                     : responseBody;
-            const bool partial =
-                transfer.receivedAnyBytes || transfer.lastUlNow > 0;
+            curl_off_t ulBytes = 0;
+            (void)curl_easy_getinfo(curl.get(), CURLINFO_SIZE_UPLOAD_T,
+                                    &ulBytes);
+            const bool partial = transfer.receivedAnyBytes ||
+                                 transfer.lastUlNow > 0 || ulBytes > 0;
             throw CurlError(
                 res, "cURL error: " + std::string(curl_easy_strerror(res)),
                 responseCode, responseHeaders, std::move(boundedErrBody),
@@ -731,10 +740,12 @@ class CurlHttpRequest {
         std::function<StreamControl(std::string_view)> onData;
         std::function<void(int, const std::map<std::string, std::string> &)>
             onHeaders;
+        std::function<void()> onStreamComplete;
         std::exception_ptr callbackException;
         bool onHeadersFired{false};
         bool stoppedByCallback{false};
         bool receivedAnyBytes{false};
+        bool hasLocationHeader{false};
         std::stop_token stopToken;
         std::optional<std::chrono::milliseconds> idleTimeout;
         std::chrono::steady_clock::time_point lastProgressAt{
@@ -1258,8 +1269,10 @@ struct SaveToFile {
 
     void operator()(CurlHttpRequest &request) const {
         if (request.activeTransfer) {
-            request.activeTransfer->onData =
-                RequestDetail::makeFileWriter(path);
+            auto writer = RequestDetail::makeFileWriter(path);
+            request.activeTransfer->onData = std::move(writer.onData);
+            request.activeTransfer->onStreamComplete =
+                std::move(writer.onFinalize);
         }
     }
 
@@ -1274,6 +1287,9 @@ struct Cert {
     Cert &operator=(const Cert &) = default;
     Cert &operator=(Cert &&) = default;
     void operator()(CurlHttpRequest &request) const {
+        if (request.stripSensitiveHeaders) {
+            return;
+        }
         if (cert.empty()) {
             throw std::invalid_argument("Cert path cannot be empty");
         }
@@ -1290,6 +1306,9 @@ struct Key {
     Key() = default;
     explicit Key(std::filesystem::path key) : key(std::move(key)) {}
     void operator()(CurlHttpRequest &request) const {
+        if (request.stripSensitiveHeaders) {
+            return;
+        }
         if (key.empty()) {
             throw std::invalid_argument("Key path cannot be empty");
         }

@@ -181,6 +181,7 @@ Automatic redirects are **disabled by default** (`FollowRedirects{false}`). When
 - HTTPS → HTTP downgrades are blocked by default.
 - Cross-origin redirects strip sensitive headers (`Authorization`, `Cookie`, `Proxy-Authorization`, `X-Api-Key`, `Api-Key`, etc.) and never reapply `Params`.
 - `301`/`302` (`POST`) and `303` transition to `GET` and drop the request body; any cross-origin redirect that would resend a request body (`301`/`302` `PUT`/`PATCH`, `307`, `308`) is blocked.
+- Note: native `WithCurl` callbacks run directly on the `CURL*` handle and can override transport options (including redirect-related libcurl flags), bypassing the library's redirect policy if configured manually.
 
 ### Error Handling & `Retry-After`
 
