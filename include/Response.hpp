@@ -146,7 +146,7 @@ inline bool isEventStreamContentType(std::string_view contentType) {
            std::isspace(static_cast<unsigned char>(contentType.back()))) {
         contentType.remove_suffix(1);
     }
-    constexpr std::string_view target = "text/event-stream";
+    constexpr std::string_view target = MediaType::SSE;
     if (contentType.size() != target.size()) {
         return false;
     }
@@ -227,10 +227,27 @@ struct HttpResponse {
     bool stoppedByCallback{false};
     bool partial{false};
 
-    bool ok() const { return status >= 200 && status < 300; }
+    [[nodiscard]] constexpr bool isInformational() const noexcept {
+        return HttpStatus::INFORMATIONAL_RANGE.contains(status);
+    }
+    [[nodiscard]] constexpr bool ok() const noexcept {
+        return HttpStatus::SUCCESS_RANGE.contains(status);
+    }
+    [[nodiscard]] constexpr bool isRedirect() const noexcept {
+        return HttpStatus::REDIRECT_RANGE.contains(status);
+    }
+    [[nodiscard]] constexpr bool isClientError() const noexcept {
+        return HttpStatus::CLIENT_ERROR_RANGE.contains(status);
+    }
+    [[nodiscard]] constexpr bool isServerError() const noexcept {
+        return HttpStatus::SERVER_ERROR_RANGE.contains(status);
+    }
+    [[nodiscard]] constexpr bool isError() const noexcept {
+        return isClientError() || isServerError();
+    }
 
     std::optional<std::chrono::seconds> retryAfter() const {
-        if (auto h = header("Retry-After")) {
+        if (auto h = header(HttpHeader::RETRY_AFTER)) {
             return RequestDetail::parseRetryAfter(*h);
         }
         return std::nullopt;
@@ -244,18 +261,14 @@ struct HttpResponse {
             }
         }
         if (values.empty()) {
-            if (auto single = header(std::string(key))) {
+            if (auto single = header(key)) {
                 values.push_back(*single);
             }
         }
         return values;
     }
 
-    std::optional<std::string> header(const std::string &key) const {
-        auto it = headers.find(key);
-        if (it != headers.end()) {
-            return it->second;
-        }
+    std::optional<std::string> header(std::string_view key) const {
         auto ieq = [](char a, char b) {
             return std::tolower(static_cast<unsigned char>(a)) ==
                    std::tolower(static_cast<unsigned char>(b));

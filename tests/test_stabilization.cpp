@@ -1651,9 +1651,8 @@ TEST(StabilizationHttp, OpenAiTransportExperimentalIntegration) {
     std::string assembled;
     bool sawDone = false;
     const auto sseResp = client.request(
-        "POST", "http://127.0.0.1:5000/v1/chat/completions",
-        Headers{{{"Authorization", "Bearer sk-test-key"},
-                 {"Accept", "text/event-stream"}}},
+        HttpMethod::POST, "http://127.0.0.1:5000/v1/chat/completions",
+        BearerAuth{"sk-test-key"}, Accept{MediaType::SSE},
         Json(nlohmann::json{{"model", "gpt-4o-mini"}, {"stream", true}}),
         ConnectTimeout{5s}, IdleTimeout{10s}, Timeout{0s},
         StopToken{stop.get_token()}, OnSse{[&](const SseEvent &ev) {

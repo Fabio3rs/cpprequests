@@ -2,6 +2,7 @@
 #ifndef REQUESTBODY_HPP
 #define REQUESTBODY_HPP
 
+#include "HttpConstants.hpp"
 #include <array>
 #include <cctype>
 #include <concepts>
@@ -117,9 +118,9 @@ inline bool equalsIgnoreCase(std::string_view a, std::string_view b) {
 }
 
 inline bool isFramingHeader(std::string_view key) {
-    return equalsIgnoreCase(key, "Content-Type") ||
-           equalsIgnoreCase(key, "Content-Length") ||
-           equalsIgnoreCase(key, "Transfer-Encoding");
+    return equalsIgnoreCase(key, HttpHeader::CONTENT_TYPE) ||
+           equalsIgnoreCase(key, HttpHeader::CONTENT_LENGTH) ||
+           equalsIgnoreCase(key, HttpHeader::TRANSFER_ENCODING);
 }
 
 inline void validateMultipartMetadata(std::string_view value,
@@ -144,12 +145,12 @@ validateFramingHeaders(RequestBody::BodyKind bodyKind,
         return;
     }
     for (const auto &header : userFramingHeaders) {
-        if (equalsIgnoreCase(header, "Content-Length") ||
-            equalsIgnoreCase(header, "Transfer-Encoding")) {
+        if (equalsIgnoreCase(header, HttpHeader::CONTENT_LENGTH) ||
+            equalsIgnoreCase(header, HttpHeader::TRANSFER_ENCODING)) {
             throw std::logic_error("Conflicting framing header '" + header +
                                    "' with request body");
         }
-        if (equalsIgnoreCase(header, "Content-Type") &&
+        if (equalsIgnoreCase(header, HttpHeader::CONTENT_TYPE) &&
             (bodyKind != RequestBody::BodyKind::RawData ||
              rawDataHasContentType)) {
             throw std::logic_error(
@@ -159,8 +160,9 @@ validateFramingHeaders(RequestBody::BodyKind bodyKind,
 }
 
 inline void validateMultipartMethod(std::string_view method) {
-    if (!equalsIgnoreCase(method, "POST") && !equalsIgnoreCase(method, "PUT") &&
-        !equalsIgnoreCase(method, "PATCH")) {
+    if (!equalsIgnoreCase(method, HttpMethod::POST) &&
+        !equalsIgnoreCase(method, HttpMethod::PUT) &&
+        !equalsIgnoreCase(method, HttpMethod::PATCH)) {
         throw std::logic_error(
             "Multipart body is only supported with POST, PUT, and PATCH");
     }
@@ -173,13 +175,14 @@ template <class ContiguousContainer = std::vector<std::uint8_t>>
 struct RawDataBase {
     RawDataBase() = default;
     RawDataBase(const ContiguousContainer &bodyIn,
-                const std::string &contentTypeIn = "")
+                std::string_view contentTypeIn = "")
         : body(bodyIn), contentType(contentTypeIn) {}
-    RawDataBase(ContiguousContainer &&bodyIn, std::string contentTypeIn = "")
-        : body(std::move(bodyIn)), contentType(std::move(contentTypeIn)) {}
+    RawDataBase(ContiguousContainer &&bodyIn,
+                std::string_view contentTypeIn = "")
+        : body(std::move(bodyIn)), contentType(contentTypeIn) {}
 
     template <RequestBody::ByteLike T, std::size_t N>
-    RawDataBase(const T (&arr)[N], std::string contentTypeIn = "")
+    RawDataBase(const T (&arr)[N], std::string_view contentTypeIn = "")
         // Exclude a single trailing '\0' from C string literals, preserving
         // any embedded NUL bytes.
         : body(reinterpret_cast<
@@ -191,30 +194,31 @@ struct RawDataBase {
                             arr[N - 1] == '\0'
                         ? 1
                         : 0)),
-          contentType(std::move(contentTypeIn)) {}
+          contentType(contentTypeIn) {}
 
     template <RequestBody::ByteLike T, std::size_t Extent>
         requires(!std::convertible_to<std::span<T, Extent>,
                                       ContiguousContainer>)
-    RawDataBase(std::span<T, Extent> span, std::string contentTypeIn = "")
+    RawDataBase(std::span<T, Extent> span, std::string_view contentTypeIn = "")
         : body(reinterpret_cast<const typename ContiguousContainer::value_type
                                     *>(span.data()),
                reinterpret_cast<const typename ContiguousContainer::value_type
                                     *>(span.data()) +
                    span.size()),
-          contentType(std::move(contentTypeIn)) {}
+          contentType(contentTypeIn) {}
 
     template <RequestBody::ByteLike T, std::size_t N>
         requires(!std::convertible_to<const std::array<T, N> &,
                                       ContiguousContainer>)
-    RawDataBase(const std::array<T, N> &arr, std::string contentTypeIn = "")
+    RawDataBase(const std::array<T, N> &arr,
+                std::string_view contentTypeIn = "")
         : body(
               reinterpret_cast<
                   const typename ContiguousContainer::value_type *>(arr.data()),
               reinterpret_cast<const typename ContiguousContainer::value_type
                                    *>(arr.data()) +
                   arr.size()),
-          contentType(std::move(contentTypeIn)) {}
+          contentType(contentTypeIn) {}
 
     RawDataBase(const RawDataBase &) = default;
     RawDataBase(RawDataBase &&) = default;
@@ -311,9 +315,9 @@ inline bool containsIgnoreCase(std::string_view haystack,
 }
 
 inline bool isSensitiveHeader(std::string_view name) {
-    return equalsIgnoreCase(name, "Authorization") ||
-           equalsIgnoreCase(name, "Proxy-Authorization") ||
-           equalsIgnoreCase(name, "Cookie") ||
+    return equalsIgnoreCase(name, HttpHeader::AUTHORIZATION) ||
+           equalsIgnoreCase(name, HttpHeader::PROXY_AUTHORIZATION) ||
+           equalsIgnoreCase(name, HttpHeader::COOKIE) ||
            equalsIgnoreCase(name, "X-Api-Key") ||
            equalsIgnoreCase(name, "Api-Key") ||
            equalsIgnoreCase(name, "X-Auth-Token") ||
@@ -367,10 +371,12 @@ evaluateRedirectPolicy(int status, std::string_view currentMethod, bool hadBody,
     RedirectDecision decision;
     decision.nextMethod = std::string(currentMethod);
     decision.stripSensitiveHeaders = crossedOrigin;
-    if (status == 303 ||
-        ((status == 301 || status == 302) && currentMethod == "POST")) {
-        if (currentMethod != "HEAD") {
-            decision.nextMethod = "GET";
+    if (status == HttpStatus::SEE_OTHER ||
+        ((status == HttpStatus::MOVED_PERMANENTLY ||
+          status == HttpStatus::FOUND) &&
+         currentMethod == HttpMethod::POST)) {
+        if (currentMethod != HttpMethod::HEAD) {
+            decision.nextMethod = std::string(HttpMethod::GET);
         }
         decision.suppressBody = true;
     } else if (crossedOrigin && hadBody) {
@@ -381,8 +387,32 @@ evaluateRedirectPolicy(int status, std::string_view currentMethod, bool hadBody,
 }
 
 inline bool isRedirectStatus(int status) {
-    return status == 301 || status == 302 || status == 303 || status == 307 ||
-           status == 308;
+    return status == HttpStatus::MOVED_PERMANENTLY ||
+           status == HttpStatus::FOUND || status == HttpStatus::SEE_OTHER ||
+           status == HttpStatus::TEMPORARY_REDIRECT ||
+           status == HttpStatus::PERMANENT_REDIRECT;
+}
+
+inline std::string base64Encode(std::string_view input) {
+    static constexpr char table[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((input.size() + 2) / 3) * 4);
+    for (std::size_t i = 0; i < input.size(); i += 3) {
+        const std::uint32_t b0 = static_cast<unsigned char>(input[i]);
+        const bool has1 = (i + 1) < input.size();
+        const bool has2 = (i + 2) < input.size();
+        const std::uint32_t b1 =
+            has1 ? static_cast<unsigned char>(input[i + 1]) : 0U;
+        const std::uint32_t b2 =
+            has2 ? static_cast<unsigned char>(input[i + 2]) : 0U;
+        const std::uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(table[(triple >> 18) & 0x3F]);
+        out.push_back(table[(triple >> 12) & 0x3F]);
+        out.push_back(has1 ? table[(triple >> 6) & 0x3F] : '=');
+        out.push_back(has2 ? table[triple & 0x3F] : '=');
+    }
+    return out;
 }
 
 template <class... Parts> struct MultipartBase {
@@ -429,5 +459,49 @@ class UrlEncodedFormSink {
     bool first_{true};
 };
 } // namespace RequestDetail
+
+namespace RequestModifiers {
+
+struct BearerAuth {
+    std::string token;
+
+    template <class RequestT> void operator()(RequestT &request) const {
+        request.setHeader(std::string(HttpHeader::AUTHORIZATION),
+                          "Bearer " + token);
+    }
+};
+
+struct BasicAuth {
+    std::string username;
+    std::string password;
+
+    template <class RequestT> void operator()(RequestT &request) const {
+        request.setHeader(
+            std::string(HttpHeader::AUTHORIZATION),
+            "Basic " + RequestDetail::base64Encode(username + ":" + password));
+    }
+};
+
+struct Accept {
+    std::string mediaType;
+
+    explicit Accept(std::string_view type) : mediaType(type) {}
+
+    template <class RequestT> void operator()(RequestT &request) const {
+        request.setHeader(std::string(HttpHeader::ACCEPT), mediaType);
+    }
+};
+
+struct UserAgent {
+    std::string value;
+
+    explicit UserAgent(std::string_view ua) : value(ua) {}
+
+    template <class RequestT> void operator()(RequestT &request) const {
+        request.setHeader(std::string(HttpHeader::USER_AGENT), value);
+    }
+};
+
+} // namespace RequestModifiers
 
 #endif // REQUESTBODY_HPP

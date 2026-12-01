@@ -278,12 +278,7 @@ class CurlHttpRequest {
 
     int getResponseCode() const { return responseCode; }
     std::map<std::string, std::string> getResponseHeaders() const;
-#if __cplusplus >= 201703L
-    std::optional<std::string> getResponseHeader(const std::string &key) const {
-        auto it = responseHeaders.find(key);
-        if (it != responseHeaders.end()) {
-            return it->second;
-        }
+    std::optional<std::string> getResponseHeader(std::string_view key) const {
         auto ieq = [](char a, char b) {
             return std::tolower(static_cast<unsigned char>(a)) ==
                    std::tolower(static_cast<unsigned char>(b));
@@ -297,15 +292,6 @@ class CurlHttpRequest {
         }
         return std::nullopt;
     }
-#else
-    std::string getResponseHeader(const std::string &key) const {
-        auto it = responseHeaders.find(key);
-        if (it != responseHeaders.end()) {
-            return it->second;
-        }
-        return "";
-    }
-#endif
 
     template <class Fun> auto getResponseAs(Fun decodeFun) {
         return decodeFun(responseBody);
@@ -361,7 +347,7 @@ class CurlHttpRequest {
 
     // Modified sendRequest to include redirect security and streaming
     template <typename... Args>
-    HttpResponse sendRequest(const std::string &method, const std::string &url,
+    HttpResponse sendRequest(std::string_view method, const std::string &url,
                              Args &&...args) {
         responseBody.clear();
         responseHeaders.clear();
@@ -369,7 +355,7 @@ class CurlHttpRequest {
         responseCode = 0;
         stoppedByCallback = false;
 
-        std::string hopMethod = method;
+        std::string hopMethod(method);
         std::string hopUrl = url;
         bool redirectSuppressBody = false;
         bool redirectStripSensitive = false;
@@ -641,38 +627,38 @@ class CurlHttpRequest {
     }
 
     template <typename... Args>
-    HttpResponse request(const std::string &method, const std::string &url,
+    HttpResponse request(std::string_view method, const std::string &url,
                          Args &&...args) {
         return sendRequest(method, url, std::forward<Args>(args)...);
     }
 
     template <typename... Args>
     const std::string &get(const std::string &url, Args &&...args) {
-        sendRequest("GET", url, std::forward<Args>(args)...);
+        sendRequest(HttpMethod::GET, url, std::forward<Args>(args)...);
         return responseBody;
     }
 
     template <typename... Args>
     const std::string &post(const std::string &url, Args &&...args) {
-        sendRequest("POST", url, std::forward<Args>(args)...);
+        sendRequest(HttpMethod::POST, url, std::forward<Args>(args)...);
         return responseBody;
     }
 
     template <typename... Args>
     const std::string &put(const std::string &url, Args &&...args) {
-        sendRequest("PUT", url, std::forward<Args>(args)...);
+        sendRequest(HttpMethod::PUT, url, std::forward<Args>(args)...);
         return responseBody;
     }
 
     template <typename... Args>
     const std::string &patch(const std::string &url, Args &&...args) {
-        sendRequest("PATCH", url, std::forward<Args>(args)...);
+        sendRequest(HttpMethod::PATCH, url, std::forward<Args>(args)...);
         return responseBody;
     }
 
     template <typename... Args>
     const std::string &delete_(const std::string &url, Args &&...args) {
-        sendRequest("DELETE", url, std::forward<Args>(args)...);
+        sendRequest(HttpMethod::DELETE_, url, std::forward<Args>(args)...);
         return responseBody;
     }
 
@@ -821,6 +807,10 @@ using RequestBody::Fields;
 using RequestBody::File;
 using RequestBody::Files;
 using RequestBody::Memory;
+using RequestModifiers::Accept;
+using RequestModifiers::BasicAuth;
+using RequestModifiers::BearerAuth;
+using RequestModifiers::UserAgent;
 
 struct ResponseJson {
 #ifdef CPPREQUEST_ENABLE_NLOHMANN_JSON
@@ -894,20 +884,21 @@ template <class ContiguousContainer>
     requires std::ranges::contiguous_range<ContiguousContainer> &&
              RequestBody::ByteLike<
                  std::ranges::range_value_t<ContiguousContainer>>
-RawData(ContiguousContainer, std::string = "") -> RawData<ContiguousContainer>;
+RawData(ContiguousContainer, std::string_view = "")
+    -> RawData<ContiguousContainer>;
 
 template <std::size_t N>
-RawData(const char (&)[N], std::string = "") -> RawData<std::string>;
+RawData(const char (&)[N], std::string_view = "") -> RawData<std::string>;
 
 template <RequestBody::ByteLike T, std::size_t N>
-RawData(const T (&)[N], std::string = "") -> RawData<std::vector<T>>;
+RawData(const T (&)[N], std::string_view = "") -> RawData<std::vector<T>>;
 
 template <RequestBody::ByteLike T, std::size_t Extent>
-RawData(std::span<T, Extent>, std::string = "")
+RawData(std::span<T, Extent>, std::string_view = "")
     -> RawData<std::vector<std::remove_cv_t<T>>>;
 
 template <RequestBody::ByteLike T, std::size_t N>
-RawData(const std::array<T, N> &, std::string = "")
+RawData(const std::array<T, N> &, std::string_view = "")
     -> RawData<std::array<T, N>>;
 
 struct Form {
@@ -1234,7 +1225,7 @@ struct OnSse {
                 const int status = req->getResponseCode();
                 const auto contentType = req->getResponseHeader("Content-Type");
                 const bool isSse =
-                    status >= 200 && status < 300 &&
+                    HttpStatus::SUCCESS_RANGE.contains(status) &&
                     (!contentType.has_value() ||
                      RequestDetail::isEventStreamContentType(*contentType));
                 if (!isSse) {

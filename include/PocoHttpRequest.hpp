@@ -59,10 +59,11 @@ class PocoHttpRequest {
     int getResponseCode() const { return responseCode; }
     auto getResponseHeaders() const { return response; }
 
-    std::optional<std::string> getResponseHeader(const std::string &key) const {
-        auto it = response.find(key);
-        if (it != response.end()) {
-            return it->second;
+    std::optional<std::string> getResponseHeader(std::string_view key) const {
+        for (const auto &kv : response) {
+            if (RequestDetail::equalsIgnoreCase(kv.first, key)) {
+                return kv.second;
+            }
         }
         return std::nullopt;
     }
@@ -171,10 +172,10 @@ class PocoHttpRequest {
     }
 
     template <class Fun, typename... Args>
-    decltype(auto) sendRequest(Fun convertRet, const std::string &method,
+    decltype(auto) sendRequest(Fun convertRet, std::string_view method,
                                const std::string &url, Args &&...args) {
         std::string currentUrl = url;
-        std::string currentMethod = method;
+        std::string currentMethod(method);
         int redirectsRemaining = maxRedirects;
         bool redirectSuppressBody = false;
         bool redirectStripSensitive = false;
@@ -498,7 +499,7 @@ class PocoHttpRequest {
     }
 
     template <typename... Args>
-    HttpResponse request(const std::string &method, const std::string &url,
+    HttpResponse request(std::string_view method, const std::string &url,
                          Args &&...args) {
         sendRequest(defaultConvert, method, url, std::forward<Args>(args)...);
         return getResponse();
@@ -645,6 +646,10 @@ using RequestBody::Fields;
 using RequestBody::File;
 using RequestBody::Files;
 using RequestBody::Memory;
+using RequestModifiers::Accept;
+using RequestModifiers::BasicAuth;
+using RequestModifiers::BearerAuth;
+using RequestModifiers::UserAgent;
 
 struct ResponsePocoJson {
     auto operator()(PocoHttpRequest & /*ununsed*/, std::istream &is,
@@ -773,20 +778,21 @@ template <class ContiguousContainer>
     requires std::ranges::contiguous_range<ContiguousContainer> &&
              RequestBody::ByteLike<
                  std::ranges::range_value_t<ContiguousContainer>>
-RawData(ContiguousContainer, std::string = "") -> RawData<ContiguousContainer>;
+RawData(ContiguousContainer, std::string_view = "")
+    -> RawData<ContiguousContainer>;
 
 template <std::size_t N>
-RawData(const char (&)[N], std::string = "") -> RawData<std::string>;
+RawData(const char (&)[N], std::string_view = "") -> RawData<std::string>;
 
 template <RequestBody::ByteLike T, std::size_t N>
-RawData(const T (&)[N], std::string = "") -> RawData<std::vector<T>>;
+RawData(const T (&)[N], std::string_view = "") -> RawData<std::vector<T>>;
 
 template <RequestBody::ByteLike T, std::size_t Extent>
-RawData(std::span<T, Extent>, std::string = "")
+RawData(std::span<T, Extent>, std::string_view = "")
     -> RawData<std::vector<std::remove_cv_t<T>>>;
 
 template <RequestBody::ByteLike T, std::size_t N>
-RawData(const std::array<T, N> &, std::string = "")
+RawData(const std::array<T, N> &, std::string_view = "")
     -> RawData<std::array<T, N>>;
 
 struct Form {

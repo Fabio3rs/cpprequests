@@ -148,3 +148,46 @@ TEST(CoreUnit, ResponseSinkConflictDetection) {
     }
     std::filesystem::remove(outPath);
 }
+
+static_assert(HttpStatus::SUCCESS_RANGE.contains(200));
+static_assert(HttpStatus::SUCCESS_RANGE.contains(299));
+static_assert(!HttpStatus::SUCCESS_RANGE.contains(199));
+static_assert(!HttpStatus::SUCCESS_RANGE.contains(300));
+static_assert(HttpStatus::SUCCESS_RANGE(HttpStatus::CREATED));
+static_assert(HttpStatus::TOO_MANY_REQUESTS == HttpStatus::CLIENT_ERROR_RANGE);
+static_assert(HttpStatus::CLIENT_ERROR_RANGE == HttpStatus::TOO_MANY_REQUESTS);
+static_assert(HttpStatus::OK != HttpStatus::SERVER_ERROR_RANGE);
+static_assert(HttpStatus::SERVER_ERROR_RANGE.contains(503));
+
+TEST(CoreUnit, HttpConstantsAndAuthConvenienceModifiers) {
+    HttpResponse rOk;
+    rOk.status = HttpStatus::OK;
+    EXPECT_TRUE(rOk.ok());
+    HttpResponse r429;
+    r429.status = HttpStatus::TOO_MANY_REQUESTS;
+    EXPECT_TRUE(r429.isClientError());
+    EXPECT_TRUE(r429.isError());
+    HttpResponse r503;
+    r503.status = HttpStatus::SERVICE_UNAVAILABLE;
+    EXPECT_TRUE(r503.isServerError());
+    EXPECT_TRUE(r503.isError());
+
+    EXPECT_EQ(RequestDetail::base64Encode("user:pass"), "dXNlcjpwYXNz");
+
+    using namespace CurlRequestArgs;
+    CurlHttpRequest req;
+    const auto resp = req.request(
+        HttpMethod::GET, "http://127.0.0.1:5000/get", BearerAuth{"tok-123"},
+        Accept{MediaType::JSON}, UserAgent{"CppRequests-Test/1.0"});
+    EXPECT_TRUE(resp.ok());
+    EXPECT_FALSE(resp.isError());
+    EXPECT_NE(resp.text.find("Bearer tok-123"), std::string::npos);
+    EXPECT_NE(resp.text.find("CppRequests-Test/1.0"), std::string::npos);
+    EXPECT_TRUE(resp.header(HttpHeader::CONTENT_TYPE).has_value());
+
+    const auto basicResp =
+        req.request(HttpMethod::GET, "http://127.0.0.1:5000/get",
+                    BasicAuth{"alice", "secret"});
+    EXPECT_TRUE(basicResp.ok());
+    EXPECT_NE(basicResp.text.find("Basic YWxpY2U6c2VjcmV0"), std::string::npos);
+}
