@@ -54,3 +54,19 @@ jobs:
         run: |
           cd build
           ctest --output-on-failure
+
+      - name: Test standalone CMake consumers
+        run: |
+          cmake -S . -B build-package -G Ninja \
+            -DCPPREQUESTS_BUILD_TESTS=OFF -DCPPREQUESTS_BUILD_EXAMPLES=OFF \
+            -DCPPREQUESTS_ENABLE_SANITIZERS=OFF
+          cmake --build build-package
+          cmake --install build-package --prefix "$RUNNER_TEMP/cpprequests-prefix"
+          mv "$RUNNER_TEMP/cpprequests-prefix" "$RUNNER_TEMP/cpprequests-relocated"
+          for mode in subdirectory fetch package; do
+            cmake -S tests/consumers -B "build-consumer-$mode" -G Ninja \
+              -DCPPREQUESTS_CONSUMER_MODE="$mode" -DCPPREQUESTS_SOURCE_DIR="$PWD" \
+              -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/cpprequests-relocated"
+            cmake --build "build-consumer-$mode"
+            ctest --test-dir "build-consumer-$mode" --output-on-failure
+          done
