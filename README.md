@@ -10,6 +10,10 @@ Include [`include/CppRequests.hpp`](include/CppRequests.hpp):
 
 ## CMake Integration
 
+When using POCO, enable both C and CXX in the consuming project if the POCO
+package exports C compile features. This is required by some POCO packages
+with older CMake releases.
+
 CppRequests requires CMake 3.18, a C++20 compiler, and libcurl 7.85 or newer. POCO and nlohmann/json are optional. All consumption modes expose `cpprequests::cpprequests`.
 
 ```cmake

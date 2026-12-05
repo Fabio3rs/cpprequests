@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(CppRequestsConsumer LANGUAGES CXX)
+project(CppRequestsConsumer LANGUAGES C CXX)
 
 if(CPPREQUESTS_CONSUMER_MODE STREQUAL "subdirectory")
     add_subdirectory("${CPPREQUESTS_SOURCE_DIR}" cpprequests)

@@ -47,6 +47,10 @@ if(CPPREQUESTS_ENABLE_POCO)
     if(TARGET Poco::Crypto AND TARGET Poco::JSON AND
        TARGET Poco::Net AND TARGET Poco::NetSSL)
         set(CPPREQUESTS_HAS_POCO TRUE)
+        # Some Poco packages export C compile features from Poco::JSON.
+        if(CPPREQUESTS_IS_TOP_LEVEL)
+            enable_language(C)
+        endif()
     endif()
 endif()
 
