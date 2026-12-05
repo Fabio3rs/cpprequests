@@ -10,10 +10,10 @@ Include [`include/CppRequests.hpp`](include/CppRequests.hpp):
 
 ## CMake Integration
 
-CppRequests is self-contained and exposes `cpprequests::cpprequests`. Warnings, sanitizers, examples, and tests are scoped strictly to CppRequests targets and default to `OFF` when consumed as a subproject.
+CppRequests requires CMake 3.18, a C++20 compiler, and libcurl 7.85 or newer. POCO and nlohmann/json are optional. All consumption modes expose `cpprequests::cpprequests`.
 
 ```cmake
-add_subdirectory(vendor/cpprequests SYSTEM)
+add_subdirectory(vendor/cpprequests)
 
 target_link_libraries(my_app PRIVATE cpprequests::cpprequests)
 ```
@@ -22,14 +22,29 @@ With `FetchContent`:
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(
-    cpprequests
-    GIT_REPOSITORY https://github.com/Fabio3rs/cpprequests.git
-    GIT_TAG main
-)
+FetchContent_Declare(cpprequests SOURCE_DIR "${CPPREQUESTS_SOURCE_DIR}")
 FetchContent_MakeAvailable(cpprequests)
 target_link_libraries(my_app PRIVATE cpprequests::cpprequests)
 ```
+
+Set `CPPREQUESTS_SOURCE_DIR` to a local checkout for offline builds. For remote FetchContent, use `GIT_REPOSITORY https://github.com/Fabio3rs/cpprequests.git` and set `GIT_TAG` to a commit you have validated.
+
+### Installed package
+
+```sh
+cmake -S . -B build -DCPPREQUESTS_ENABLE_SANITIZERS=OFF
+cmake --build build --config Release
+cmake --install build --config Release --prefix /path/to/prefix
+```
+
+Add the prefix to the consumer's `CMAKE_PREFIX_PATH`.
+
+```cmake
+find_package(cpprequests 0.1.0 EXACT CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE cpprequests::cpprequests)
+```
+
+Version 0.1.0 is the initial package version. Versioned requests use exact matching during early development. The package resolves libcurl and any optional dependencies enabled in the installed build. Keep their packages discoverable after moving the cpprequests prefix.
 
 ### CMake Options
 
@@ -40,6 +55,9 @@ target_link_libraries(my_app PRIVATE cpprequests::cpprequests)
 | `CPPREQUESTS_BUILD_TESTS` | `ON` / `OFF` | Build GoogleTest suite |
 | `CPPREQUESTS_ENABLE_SANITIZERS` | `ON` / `OFF` | Enable ASan + UBSan on CppRequests targets |
 | `CPPREQUESTS_BUILD_EXAMPLES` | `ON` / `OFF` | Build `src/main.cpp` example binary |
+| `CPPREQUESTS_INSTALL` | `ON` / `OFF` | Install the library, headers, and CMake package |
+
+Build warnings are private. Sanitizer instrumentation in a static build requires the final executable to link the sanitizer runtimes, so instrumented builds propagate the necessary link options to consumers.
 
 ## Backend Capabilities
 

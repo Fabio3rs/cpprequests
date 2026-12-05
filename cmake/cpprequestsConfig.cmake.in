@@ -1,0 +1,14 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(CURL @CPPREQUESTS_MINIMUM_CURL_VERSION@)
+
+if(@CPPREQUESTS_HAS_POCO@)
+    find_dependency(Poco CONFIG COMPONENTS Crypto JSON Net NetSSL)
+endif()
+if(@NLOHMANN_JSON_AVAILABLE@)
+    find_dependency(nlohmann_json CONFIG)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/cpprequestsTargets.cmake")
+check_required_components(cpprequests)
