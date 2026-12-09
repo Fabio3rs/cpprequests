@@ -1490,7 +1490,10 @@ TEST(StabilizationHttp, CurlProxyWithCurlMultithreadAndTlsIsolation) {
         if (pfs >> pid && pid > 0) {
             const std::string killCmd =
                 "kill " + std::to_string(pid) + " 2>/dev/null || true";
-            (void)std::system(killCmd.c_str());
+            // Best-effort cleanup; GCC ignores a (void) cast on
+            // warn_unused_result functions such as system().
+            if (std::system(killCmd.c_str()) != 0) {
+            }
         }
     }
     std::error_code ec;
