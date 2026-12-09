@@ -5,7 +5,7 @@ prefix=@CPPREQUESTS_PC_PREFIX@
 exec_prefix=${prefix}
 libdir=@CPPREQUESTS_PC_LIBDIR@
 includedir=@CPPREQUESTS_PC_INCLUDEDIR@
-
+@CPPREQUESTS_PC_POCO_MODULE_VARIABLES@
 Name: cpprequests-poco
 Description: POCO backend for cpprequests
 URL: @PROJECT_HOMEPAGE_URL@

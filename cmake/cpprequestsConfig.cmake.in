@@ -4,9 +4,11 @@
 #
 # Imported targets:
 #   cpprequests::cpprequests  conventional library (headers + libcpprequests)
-#   cpprequests::modules      C++20 named modules `cpprequests` (and
-#                             `cpprequests.poco`); only when the installed
-#                             variant was built with them and CMake >= 3.28.
+#   cpprequests::modules      C++20 named module `cpprequests`; only when the
+#                             installed variant was built with modules and
+#                             CMake >= 3.28 (component `modules`)
+#   cpprequests::modules_poco C++20 named module `cpprequests.poco`, when
+#                             also built with POCO (component `modules_poco`)
 #
 # Result variables describing the installed variant:
 #   cpprequests_SHARED          ON when libcpprequests is a shared library
@@ -35,6 +37,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/cpprequestsTargets.cmake")
 set(cpprequests_poco_FOUND ${cpprequests_HAS_POCO})
 set(cpprequests_json_FOUND ${cpprequests_HAS_JSON})
 set(cpprequests_modules_FOUND FALSE)
+set(cpprequests_modules_poco_FOUND FALSE)
 
 if(cpprequests_HAS_MODULES)
     set_and_check(cpprequests_MODULES_MANIFEST "@PACKAGE_CPPREQUESTS_MODULES_MANIFEST_INSTALL_PATH@")
@@ -44,7 +47,26 @@ if(cpprequests_HAS_MODULES)
        EXISTS "${CMAKE_CURRENT_LIST_DIR}/cpprequestsModulesTargets.cmake")
         include("${CMAKE_CURRENT_LIST_DIR}/cpprequestsModulesTargets.cmake")
         set(cpprequests_modules_FOUND TRUE)
-    elseif("modules" IN_LIST cpprequests_FIND_COMPONENTS)
+        if(TARGET cpprequests::modules_poco)
+            set(cpprequests_modules_poco_FOUND TRUE)
+        endif()
+        # CMake compiles the BMIs of imported modules in the consumer's build,
+        # but does not apply the consumer's CMAKE_CXX_EXTENSIONS to them
+        # (CMake <= 3.30 uses the compiler default, e.g. gnu++20), and Clang
+        # refuses a BMI whose dialect differs from the importer's. Follow the
+        # consumer's setting when it is known at find_package() time; targets
+        # that set CXX_EXTENSIONS individually must set it here as well.
+        if(DEFINED CMAKE_CXX_EXTENSIONS)
+            foreach(_cpprequests_module_target IN ITEMS cpprequests::modules cpprequests::modules_poco)
+                if(TARGET ${_cpprequests_module_target})
+                    set_property(TARGET ${_cpprequests_module_target}
+                        PROPERTY CXX_EXTENSIONS ${CMAKE_CXX_EXTENSIONS})
+                endif()
+            endforeach()
+            unset(_cpprequests_module_target)
+        endif()
+    elseif("modules" IN_LIST cpprequests_FIND_COMPONENTS OR
+           "modules_poco" IN_LIST cpprequests_FIND_COMPONENTS)
         set(cpprequests_modules_NOT_FOUND_MESSAGE
             "cpprequests::modules requires CMake 3.28 or newer (running ${CMAKE_VERSION})")
     endif()

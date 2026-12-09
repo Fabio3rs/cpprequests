@@ -162,6 +162,9 @@ set(CPPREQUESTS_PC_VARIANT
 if(NOT DEFINED CPPREQUESTS_PC_MODULE_VARIABLES)
     set(CPPREQUESTS_PC_MODULE_VARIABLES "")
 endif()
+if(NOT DEFINED CPPREQUESTS_PC_POCO_MODULE_VARIABLES)
+    set(CPPREQUESTS_PC_POCO_MODULE_VARIABLES "")
+endif()
 
 # --- cpprequests.pc ----------------------------------------------------------
 set(_requires "")

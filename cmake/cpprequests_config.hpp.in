@@ -32,4 +32,17 @@
 #define CPPREQUEST_ENABLE_NLOHMANN_JSON 1
 #endif
 
+// The same facts as constants, for code that cannot see macros (C++ module
+// importers: `import cpprequests;` exports cpprequests::config).
+namespace cpprequests::config {
+inline constexpr int version_major = CPPREQUESTS_VERSION_MAJOR;
+inline constexpr int version_minor = CPPREQUESTS_VERSION_MINOR;
+inline constexpr int version_patch = CPPREQUESTS_VERSION_PATCH;
+inline constexpr char version[] = CPPREQUESTS_VERSION_STRING;
+inline constexpr bool has_curl = true;
+inline constexpr bool has_poco = CPPREQUESTS_CONFIG_HAS_POCO != 0;
+inline constexpr bool has_json = CPPREQUESTS_CONFIG_HAS_NLOHMANN_JSON != 0;
+inline constexpr bool shared_library = CPPREQUESTS_SHARED_LIBRARY != 0;
+} // namespace cpprequests::config
+
 #endif // CPPREQUESTS_CONFIG_HPP

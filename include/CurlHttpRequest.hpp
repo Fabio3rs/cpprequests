@@ -1139,7 +1139,12 @@ struct CurlMimeSink {
 
 template <class... Parts>
 struct Multipart : RequestDetail::MultipartBase<Parts...> {
-    using RequestDetail::MultipartBase<Parts...>::MultipartBase;
+    // Same signature as the base constructor. Declaring it here (instead of
+    // inheriting it) also yields an implicit deduction guide, which compilers
+    // that cannot see the explicit guide through a module import (GCC 14)
+    // still use for `Multipart{Field{...}, ...}`.
+    explicit Multipart(Parts... parts)
+        : RequestDetail::MultipartBase<Parts...>(std::move(parts)...) {}
 
     void operator()(CurlHttpRequest &request) const {
         if (request.suppressBody) {
