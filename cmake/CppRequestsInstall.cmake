@@ -88,3 +88,4 @@ install(FILES
     COMPONENT development)
 
 include(CppRequestsPkgConfig)
+include(CppRequestsPackaging)
