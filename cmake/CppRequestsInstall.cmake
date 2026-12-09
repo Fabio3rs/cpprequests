@@ -4,6 +4,7 @@
 #   include/cpprequests/*.hpp                public headers + cpprequests_config.hpp
 #   lib/libcpprequests.{a,so}                the library
 #   lib/cmake/cpprequests/                   find_package(cpprequests) files
+#   lib/pkgconfig/cpprequests[-poco].pc      pkg-config metadata
 #   lib/cpprequests.modules.json             module discovery manifest (modules)
 #   share/cpprequests/modules/*.cppm         module interface sources (modules)
 #   share/doc/cpprequests/                   LICENSE, README.md
@@ -85,3 +86,5 @@ install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
     DESTINATION "${CPPREQUESTS_DOC_INSTALL_DIR}"
     COMPONENT development)
+
+include(CppRequestsPkgConfig)
