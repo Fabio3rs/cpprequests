@@ -2,6 +2,10 @@
 #ifndef CURLHTTPREQUEST_HPP
 #define CURLHTTPREQUEST_HPP
 
+#if __has_include("cpprequests_config.hpp")
+#include "cpprequests_config.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cctype>

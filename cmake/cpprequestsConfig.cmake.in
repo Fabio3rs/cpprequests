@@ -1,0 +1,56 @@
+# cpprequests CMake package configuration.
+#
+#   find_package(cpprequests [version] [CONFIG] [COMPONENTS poco json modules])
+#
+# Imported targets:
+#   cpprequests::cpprequests  conventional library (headers + libcpprequests)
+#   cpprequests::modules      C++20 named modules `cpprequests` (and
+#                             `cpprequests.poco`); only when the installed
+#                             variant was built with them and CMake >= 3.28.
+#
+# Result variables describing the installed variant:
+#   cpprequests_SHARED          ON when libcpprequests is a shared library
+#   cpprequests_HAS_POCO        POCO backend available
+#   cpprequests_HAS_JSON        nlohmann/json helpers available
+#   cpprequests_HAS_MODULES     named module interfaces installed
+#   cpprequests_MODULES_MANIFEST  path of the module discovery manifest
+@PACKAGE_INIT@
+
+set(cpprequests_SHARED @CPPREQUESTS_BUILD_SHARED@)
+set(cpprequests_HAS_POCO @CPPREQUESTS_HAS_POCO@)
+set(cpprequests_HAS_JSON @NLOHMANN_JSON_AVAILABLE@)
+set(cpprequests_HAS_MODULES @CPPREQUESTS_EXPORT_MODULES@)
+
+include(CMakeFindDependencyMacro)
+find_dependency(CURL)
+if(cpprequests_HAS_POCO)
+    find_dependency(Poco COMPONENTS Crypto JSON Net NetSSL)
+endif()
+if(cpprequests_HAS_JSON)
+    find_dependency(nlohmann_json)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/cpprequestsTargets.cmake")
+
+set(cpprequests_poco_FOUND ${cpprequests_HAS_POCO})
+set(cpprequests_json_FOUND ${cpprequests_HAS_JSON})
+set(cpprequests_modules_FOUND FALSE)
+
+if(cpprequests_HAS_MODULES)
+    set_and_check(cpprequests_MODULES_MANIFEST "@PACKAGE_CPPREQUESTS_MODULES_MANIFEST_INSTALL_PATH@")
+    # Imported CXX_MODULES file sets need CMake 3.28; older CMake keeps using
+    # the conventional target only.
+    if(NOT CMAKE_VERSION VERSION_LESS 3.28 AND
+       EXISTS "${CMAKE_CURRENT_LIST_DIR}/cpprequestsModulesTargets.cmake")
+        include("${CMAKE_CURRENT_LIST_DIR}/cpprequestsModulesTargets.cmake")
+        set(cpprequests_modules_FOUND TRUE)
+    elseif("modules" IN_LIST cpprequests_FIND_COMPONENTS)
+        set(cpprequests_modules_NOT_FOUND_MESSAGE
+            "cpprequests::modules requires CMake 3.28 or newer (running ${CMAKE_VERSION})")
+    endif()
+elseif("modules" IN_LIST cpprequests_FIND_COMPONENTS)
+    set(cpprequests_modules_NOT_FOUND_MESSAGE
+        "this cpprequests installation was built without CPPREQUESTS_BUILD_MODULES")
+endif()
+
+check_required_components(cpprequests)

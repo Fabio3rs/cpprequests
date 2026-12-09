@@ -1,5 +1,9 @@
 #pragma once
 
+#if __has_include("cpprequests_config.hpp")
+#include "cpprequests_config.hpp"
+#endif
+
 #include <string_view>
 
 namespace HttpMethod {
