@@ -1,0 +1,138 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "dev",
+      "inherits": "base",
+      "displayName": "Development",
+      "description": "Debug build with ASan/UBSan, tests and the example (not installable/packageable).",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CPPREQUESTS_ENABLE_SANITIZERS": "ON",
+        "CPPREQUESTS_BUILD_TESTS": "ON",
+        "CPPREQUESTS_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "release",
+      "inherits": "base",
+      "displayName": "Release",
+      "description": "Optimized static library with tests, no sanitizers.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CPPREQUESTS_ENABLE_SANITIZERS": "OFF",
+        "CPPREQUESTS_BUILD_TESTS": "ON",
+        "CPPREQUESTS_BUILD_EXAMPLES": "OFF"
+      }
+    },
+    {
+      "name": "release-shared",
+      "inherits": "release",
+      "displayName": "Release (shared library)",
+      "description": "As release, building libcpprequests.so.",
+      "cacheVariables": {
+        "CPPREQUESTS_BUILD_SHARED": "ON"
+      }
+    },
+    {
+      "name": "modules",
+      "inherits": "release",
+      "displayName": "C++ modules",
+      "description": "Release build with the named modules (CMake 3.28+, Ninja, Clang 16+ or GCC 14+; see README for GCC 14 limits). Select the compiler with CXX.",
+      "cacheVariables": {
+        "CPPREQUESTS_BUILD_MODULES": "ON"
+      }
+    },
+    {
+      "name": "package",
+      "inherits": "base",
+      "displayName": "Distribution package",
+      "description": "Release build for cmake --install and CPack (DEB/TGZ), prefix /usr, no tests or sanitizers.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_INSTALL_PREFIX": "/usr",
+        "CPPREQUESTS_ENABLE_SANITIZERS": "OFF",
+        "CPPREQUESTS_BUILD_TESTS": "OFF",
+        "CPPREQUESTS_BUILD_EXAMPLES": "OFF",
+        "CPPREQUESTS_INSTALL": "ON"
+      }
+    },
+    {
+      "name": "package-modules",
+      "inherits": "package",
+      "displayName": "Distribution package with C++ modules",
+      "description": "As package, also installing the module interfaces, manifest and cpprequests::modules.",
+      "cacheVariables": {
+        "CPPREQUESTS_BUILD_MODULES": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "dev", "configurePreset": "dev" },
+    { "name": "release", "configurePreset": "release" },
+    { "name": "release-shared", "configurePreset": "release-shared" },
+    { "name": "modules", "configurePreset": "modules" },
+    { "name": "package", "configurePreset": "package" },
+    { "name": "package-modules", "configurePreset": "package-modules" }
+  ],
+  "testPresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    { "name": "dev", "inherits": "base", "configurePreset": "dev" },
+    { "name": "release", "inherits": "base", "configurePreset": "release" },
+    { "name": "release-shared", "inherits": "base", "configurePreset": "release-shared" },
+    { "name": "modules", "inherits": "base", "configurePreset": "modules" }
+  ],
+  "packagePresets": [
+    { "name": "package", "configurePreset": "package", "generators": ["TGZ", "DEB"] },
+    { "name": "package-modules", "configurePreset": "package-modules", "generators": ["TGZ", "DEB"] }
+  ],
+  "workflowPresets": [
+    {
+      "name": "dev",
+      "steps": [
+        { "type": "configure", "name": "dev" },
+        { "type": "build", "name": "dev" },
+        { "type": "test", "name": "dev" }
+      ]
+    },
+    {
+      "name": "modules",
+      "steps": [
+        { "type": "configure", "name": "modules" },
+        { "type": "build", "name": "modules" },
+        { "type": "test", "name": "modules" }
+      ]
+    },
+    {
+      "name": "package",
+      "steps": [
+        { "type": "configure", "name": "package" },
+        { "type": "build", "name": "package" },
+        { "type": "package", "name": "package" }
+      ]
+    },
+    {
+      "name": "package-modules",
+      "steps": [
+        { "type": "configure", "name": "package-modules" },
+        { "type": "build", "name": "package-modules" },
+        { "type": "package", "name": "package-modules" }
+      ]
+    }
+  ]
+}
