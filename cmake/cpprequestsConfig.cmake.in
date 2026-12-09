@@ -77,4 +77,24 @@ elseif("modules" IN_LIST cpprequests_FIND_COMPONENTS)
         "this cpprequests installation was built without CPPREQUESTS_BUILD_MODULES")
 endif()
 
+# Name each missing required component (check_required_components only
+# reports that the package was not found).
+set(_cpprequests_missing "")
+foreach(_comp IN LISTS cpprequests_FIND_COMPONENTS)
+    if(cpprequests_FIND_REQUIRED_${_comp} AND NOT cpprequests_${_comp}_FOUND)
+        set(_why "not available in this installation")
+        if(DEFINED cpprequests_${_comp}_NOT_FOUND_MESSAGE)
+            set(_why "${cpprequests_${_comp}_NOT_FOUND_MESSAGE}")
+        endif()
+        list(APPEND _cpprequests_missing "${_comp} (${_why})")
+    endif()
+endforeach()
+if(_cpprequests_missing)
+    list(JOIN _cpprequests_missing "; " _cpprequests_missing)
+    set(cpprequests_NOT_FOUND_MESSAGE
+        "missing required components: ${_cpprequests_missing}")
+endif()
+unset(_cpprequests_missing)
+unset(_why)
+
 check_required_components(cpprequests)

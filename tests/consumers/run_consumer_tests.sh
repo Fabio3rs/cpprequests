@@ -57,11 +57,17 @@ export PKG_CONFIG_PATH="$pcdir${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 libdir="$(pkg-config --variable=libdir cpprequests)"
 export LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
+# Fails if a file names a path inside $source_tree. The path must start a
+# token (or follow -I) and end at a separator, so /src does not match
+# /work/src and /pfx does not match /pfx-moved.
 check_no_source_tree() {
     [[ -z "$source_tree" ]] && return 0
-    if grep -rqsF "$source_tree" "$@"; then
+    local escaped pattern
+    escaped="$(printf '%s' "${source_tree%/}" | sed 's/[][\.*^$+?(){}|]/\\&/g')"
+    pattern="(^|[^A-Za-z0-9._/-]|-I)${escaped}(/|[^A-Za-z0-9._-]|\$)"
+    if grep -rqsE "$pattern" "$@"; then
         echo "consumer build references the source tree $source_tree:" >&2
-        grep -rlsF "$source_tree" "$@" >&2
+        grep -rlsE "$pattern" "$@" >&2
         exit 1
     fi
 }
@@ -71,7 +77,7 @@ cmake -S "$work/src/find_package" -B "$work/find_package" "${generator[@]}" \
     -DCMAKE_CXX_COMPILER="$cxx" -DCMAKE_PREFIX_PATH="$prefix" \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCONSUMER_SKIP_POCO=$skip_poco "${cmake_expect[@]}"
 cmake --build "$work/find_package"
-ctest --test-dir "$work/find_package" --output-on-failure
+(cd "$work/find_package" && ctest --output-on-failure)  # no --test-dir: CMake < 3.20
 check_no_source_tree "$work/find_package/compile_commands.json"
 
 step "pkg-config consumer ($cxx, $(pkg-config --modversion cpprequests), $(pkg-config --variable=library_type cpprequests))"
@@ -139,7 +145,7 @@ if [[ "$modules" == 1 ]]; then
         -DCMAKE_CXX_COMPILER="$cxx" -DCMAKE_PREFIX_PATH="$prefix" \
         -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCONSUMER_SKIP_POCO=$skip_poco
     cmake --build "$work/modules"
-    ctest --test-dir "$work/modules" --output-on-failure
+    (cd "$work/modules" && ctest --output-on-failure)
     check_no_source_tree "$work/modules/compile_commands.json"
     fi
 fi

@@ -784,7 +784,7 @@ template <class RequestT, class ArgsTag> void runSharedMultipartSuite() {
     {
         RequestT req;
         // Part order, repeated fields, repeated files, custom filename & type
-        const typename ArgsTag::Multipart mp{
+        const auto mp = ArgsTag::multipart(
             typename ArgsTag::Field{"first", "one\ntwo"},
             typename ArgsTag::File{"upload", binPath, "remote.bin",
                                    "application/x-custom-bin"},
@@ -792,8 +792,7 @@ template <class RequestT, class ArgsTag> void runSharedMultipartSuite() {
             typename ArgsTag::Files{
                 {{"upload", txtPath, "renamed.txt", "text/markdown"},
                  {"upload", binPath}}},
-            typename ArgsTag::Field{"last", "final"},
-        };
+            typename ArgsTag::Field{"last", "final"});
 
         // Reuse the same const Multipart across two requests
         for (int attempt = 0; attempt < 2; ++attempt) {
@@ -854,17 +853,17 @@ template <class RequestT, class ArgsTag> void runSharedMultipartSuite() {
         // Missing file throws, and request remains reusable afterwards
         EXPECT_THROW(
             req.request("POST", "http://127.0.0.1:5000/multipart_inspect",
-                        typename ArgsTag::Multipart{
+                        ArgsTag::multipart(
                             typename ArgsTag::Field{"ok", "1"},
                             typename ArgsTag::File{
-                                "missing", tmpDir / "does_not_exist.bin"}}),
+                                "missing", tmpDir / "does_not_exist.bin"})),
             std::exception);
 
         // Metadata injection rejected, and request remains reusable afterwards
         EXPECT_THROW(
             req.request("POST", "http://127.0.0.1:5000/multipart_inspect",
-                        typename ArgsTag::Multipart{
-                            typename ArgsTag::File{"bad\"name", binPath}}),
+                        ArgsTag::multipart(
+                            typename ArgsTag::File{"bad\"name", binPath})),
             std::invalid_argument);
 
         // Multipart combined with OnSse
@@ -885,9 +884,8 @@ template <class RequestT, class ArgsTag> void runSharedMultipartSuite() {
         RequestT req;
         req.setHeader("Content-Type", "application/json");
         EXPECT_THROW(
-            req.request(
-                "POST", "http://127.0.0.1:5000/multipart_inspect",
-                typename ArgsTag::Multipart{typename ArgsTag::Field{"k", "v"}}),
+            req.request("POST", "http://127.0.0.1:5000/multipart_inspect",
+                        ArgsTag::multipart(typename ArgsTag::Field{"k", "v"})),
             std::logic_error);
     }
 
@@ -896,7 +894,11 @@ template <class RequestT, class ArgsTag> void runSharedMultipartSuite() {
 }
 
 struct CurlTag {
-    template <class... P> using Multipart = CurlRequestArgs::Multipart<P...>;
+    // A function rather than an alias template: CTAD through alias
+    // templates (P1814) needs Clang 19+.
+    template <class... P> static auto multipart(P... parts) {
+        return CurlRequestArgs::Multipart{std::move(parts)...};
+    }
     using Field = CurlRequestArgs::Field;
     using Fields = CurlRequestArgs::Fields;
     using File = CurlRequestArgs::File;
@@ -912,7 +914,11 @@ struct CurlTag {
 
 #ifdef CPPREQUESTS_HAS_POCO
 struct PocoTag {
-    template <class... P> using Multipart = PocoRequestArgs::Multipart<P...>;
+    // A function rather than an alias template: CTAD through alias
+    // templates (P1814) needs Clang 19+.
+    template <class... P> static auto multipart(P... parts) {
+        return PocoRequestArgs::Multipart{std::move(parts)...};
+    }
     using Field = PocoRequestArgs::Field;
     using Fields = PocoRequestArgs::Fields;
     using File = PocoRequestArgs::File;
@@ -1279,14 +1285,13 @@ template <class RequestT, class ArgsTag> void runSharedMemoryAndMethodsSuite() {
     RequestT req;
 
     // Multipart rejected on GET/DELETE before transfer
-    EXPECT_THROW(req.request("GET", "http://127.0.0.1:5000/multipart_inspect",
-                             typename ArgsTag::Multipart{
-                                 typename ArgsTag::Field{"k", "v"}}),
-                 std::logic_error);
     EXPECT_THROW(
-        req.request(
-            "DELETE", "http://127.0.0.1:5000/multipart_inspect",
-            typename ArgsTag::Multipart{typename ArgsTag::Field{"k", "v"}}),
+        req.request("GET", "http://127.0.0.1:5000/multipart_inspect",
+                    ArgsTag::multipart(typename ArgsTag::Field{"k", "v"})),
+        std::logic_error);
+    EXPECT_THROW(
+        req.request("DELETE", "http://127.0.0.1:5000/multipart_inspect",
+                    ArgsTag::multipart(typename ArgsTag::Field{"k", "v"})),
         std::logic_error);
 
     // Memory part (designated initializers) + empty field + empty file +
@@ -1298,7 +1303,7 @@ template <class RequestT, class ArgsTag> void runSharedMemoryAndMethodsSuite() {
     for (const std::string method : {"POST", "PUT", "PATCH"}) {
         const auto resp = req.request(
             method, "http://127.0.0.1:5000/multipart_inspect",
-            typename ArgsTag::Multipart{
+            ArgsTag::multipart(
                 typename ArgsTag::Field{"empty_field", ""},
                 typename ArgsTag::Memory{
                     .name = "mem_file",
@@ -1307,8 +1312,8 @@ template <class RequestT, class ArgsTag> void runSharedMemoryAndMethodsSuite() {
                     .contentType = "image/png",
                 },
                 typename ArgsTag::File{.name = "empty_file", .path = emptyFile},
-                typename ArgsTag::File{.name = "uni_file", .path = unicodeFile},
-            });
+                typename ArgsTag::File{.name = "uni_file",
+                                       .path = unicodeFile}));
         ASSERT_EQ(resp.status, 200) << "Method: " << method;
         const auto respJson = resp.json();
         const auto &parts = respJson["parts"];

@@ -3,6 +3,12 @@
 # assert that the package metadata matches the installed variant.
 cmake_minimum_required(VERSION 3.18)
 project(cpprequests_find_package_consumer LANGUAGES CXX)
+# Poco::JSON (Ubuntu's POCO 1.11 config) declares the C feature
+# c_variadic_macros; CMake < 3.22 then refuses to generate a C++-only project
+# ("Cannot use features from non-enabled language C").
+if(CMAKE_VERSION VERSION_LESS 3.22)
+    enable_language(C)
+endif()
 
 find_package(cpprequests 0.1 CONFIG REQUIRED)
 
