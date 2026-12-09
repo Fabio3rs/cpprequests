@@ -8,49 +8,146 @@ on:
     branches:
       - main
 
+env:
+  CPPREQUESTS_TEST_URL: http://127.0.0.1:5000/get
+  # Debian/Ubuntu development packages of the dependencies.
+  DEPS: ninja-build cmake pkg-config libcurl4-openssl-dev nlohmann-json3-dev libpoco-dev libgtest-dev
+
 jobs:
-  build:
-    runs-on: ubuntu-latest
-
+  # Unit/integration suite (Debug + ASan/UBSan, the `dev` preset).
+  test:
+    name: test (${{ matrix.cxx }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cc: gcc, cxx: g++, poco: 'ON' }
+          # Ubuntu 24.04's POCO 1.11 headers do not compile with Clang in
+          # C++20 mode (ambiguous format()), so Clang runs the curl backend.
+          - { cc: clang-18, cxx: clang++-18, poco: 'OFF' }
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
     steps:
-      # Checkout repository
-      - name: Checkout code
-        uses: actions/checkout@v3
-
-      # Set up Python and create virtual environment
-      - name: Set up Python environment
-        uses: actions/setup-python@v4
-        with:
-          python-version: '3.x'
-
-      - name: Create and activate virtual environment
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y $DEPS clang-18 libclang-rt-18-dev
+      - name: Start test server
         run: |
-          python -m venv venv
-          source venv/bin/activate
-          pip install flask
-
-      - name: Run test server
+          python3 -m venv .venv && .venv/bin/pip install flask
+          nohup .venv/bin/python tests/testserver.py > testserver.log 2>&1 &
+      - name: Configure, build and test
         run: |
-          source venv/bin/activate
-          nohup python ./tests/testserver.py &
+          cmake --preset dev -DCPPREQUESTS_ENABLE_POCO=${{ matrix.poco }}
+          cmake --build --preset dev
+          ctest --preset dev
 
-      # Install dependencies
+  # Install (static and shared), then build the external consumers out of
+  # tree against the installation, after moving it (relocatability).
+  install:
+    name: install + consumers (${{ matrix.preset }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { preset: release, shared: 0 }
+          - { preset: release-shared, shared: 1 }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y $DEPS
+      - name: Start test server
+        run: |
+          python3 -m venv .venv && .venv/bin/pip install flask
+          nohup .venv/bin/python tests/testserver.py > testserver.log 2>&1 &
+      - name: Build and test
+        run: |
+          cmake --preset ${{ matrix.preset }}
+          cmake --build --preset ${{ matrix.preset }}
+          ctest --preset ${{ matrix.preset }}
+      - name: Install and relocate
+        run: |
+          cmake --install build/${{ matrix.preset }} --prefix "$RUNNER_TEMP/staged"
+          mv "$RUNNER_TEMP/staged" "$RUNNER_TEMP/relocated"
+      - name: External consumers
+        run: |
+          tests/consumers/run_consumer_tests.sh --prefix "$RUNNER_TEMP/relocated" \
+            --work "$RUNNER_TEMP/consumers" --source-tree "$PWD" \
+            --expect-shared ${{ matrix.shared }} --expect-poco 1 --expect-json 1
+
+  # The conventional build keeps CMake 3.18 as its minimum.
+  cmake-minimum:
+    name: CMake 3.18
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build cmake libpoco-dev libcurl4-openssl-dev
-          sudo apt-get install -y g++ clang clang-format clang-tidy libgtest-dev nlohmann-json3-dev
-
-      # Build the project
-      - name: Configure and build
+          sudo apt-get update && sudo apt-get install -y $DEPS
+          python3 -m venv "$RUNNER_TEMP/cmake" && "$RUNNER_TEMP/cmake/bin/pip" install cmake==3.18.4.post1
+          echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
+      - name: Start test server
         run: |
-          mkdir -p build
-          cd build
-          cmake -G Ninja ..
-          ninja
-
-      # Run tests
-      - name: Run tests
+          python3 -m venv .venv && .venv/bin/pip install flask
+          nohup .venv/bin/python tests/testserver.py > testserver.log 2>&1 &
+      - name: Build, test, install, consume
         run: |
-          cd build
-          ctest --output-on-failure
+          cmake --version
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCPPREQUESTS_ENABLE_SANITIZERS=OFF
+          cmake --build build
+          (cd build && ctest --output-on-failure)
+          cmake --install build --prefix "$RUNNER_TEMP/install"
+          tests/consumers/run_consumer_tests.sh --prefix "$RUNNER_TEMP/install" \
+            --work "$RUNNER_TEMP/consumers" --source-tree "$PWD"
+
+  # Named modules with Clang 18 and a CMake that can import them (3.28.4+).
+  modules:
+    name: modules (clang-18)
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang-18
+      CXX: clang++-18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y $DEPS clang-18 clang-tools-18
+          python3 -m venv "$RUNNER_TEMP/cmake" && "$RUNNER_TEMP/cmake/bin/pip" install cmake==3.29.6
+          echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
+      - name: Start test server
+        run: |
+          python3 -m venv .venv && .venv/bin/pip install flask
+          nohup .venv/bin/python tests/testserver.py > testserver.log 2>&1 &
+      - name: Build and test (in-tree module consumers)
+        run: |
+          cmake --preset modules -DCPPREQUESTS_ENABLE_POCO=OFF
+          cmake --build --preset modules
+          ctest --preset modules
+      - name: Install and run external module consumers
+        run: |
+          cmake --install build/modules --prefix "$RUNNER_TEMP/install"
+          tests/consumers/run_consumer_tests.sh --prefix "$RUNNER_TEMP/install" \
+            --work "$RUNNER_TEMP/consumers" --source-tree "$PWD" --cxx clang++-18 \
+            --modules --expect-modules 1 --expect-poco 0
+
+  # CPack packages; the DEB is installed, used and removed in a container.
+  package:
+    name: package (DEB + TGZ)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y $DEPS
+      - name: Build packages
+        run: cmake --workflow --preset package
+      - name: Install, consume and remove the DEB (ubuntu:24.04)
+        run: tests/packaging/test_deb_in_container.sh build/package/libcpprequests-dev_*_amd64.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: |
+            build/package/*.deb
+            build/package/*.tar.gz
+            build/package/*.sha256
