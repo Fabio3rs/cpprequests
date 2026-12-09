@@ -49,20 +49,42 @@ if(CPPREQUESTS_ENABLE_SANITIZERS AND NOT MSVC)
         -fno-omit-frame-pointer -fsanitize=address,undefined -g)
 endif()
 
-find_package(CURL REQUIRED)
+# CURLOPT_PROTOCOLS_STR and CURLOPT_REDIR_PROTOCOLS_STR require curl 7.85.
+set(CPPREQUESTS_MINIMUM_CURL_VERSION 7.85)
+find_package(CURL ${CPPREQUESTS_MINIMUM_CURL_VERSION} REQUIRED)
 
+# Optional dependencies are used through their imported targets. A parent
+# project that already provides them (add_subdirectory, FetchContent) is
+# not searched again.
+set(CPPREQUESTS_POCO_TARGETS Poco::Crypto Poco::JSON Poco::Net Poco::NetSSL)
 set(CPPREQUESTS_HAS_POCO FALSE)
 if(CPPREQUESTS_ENABLE_POCO)
-    find_package(Poco COMPONENTS Crypto JSON Net NetSSL)
-    if(Poco_FOUND)
-        set(CPPREQUESTS_HAS_POCO TRUE)
+    set(_cpprequests_poco_complete TRUE)
+    foreach(_target IN LISTS CPPREQUESTS_POCO_TARGETS)
+        if(NOT TARGET ${_target})
+            set(_cpprequests_poco_complete FALSE)
+        endif()
+    endforeach()
+    if(NOT _cpprequests_poco_complete)
+        find_package(Poco CONFIG COMPONENTS Crypto JSON Net NetSSL)
+        set(_cpprequests_poco_complete TRUE)
+        foreach(_target IN LISTS CPPREQUESTS_POCO_TARGETS)
+            if(NOT TARGET ${_target})
+                set(_cpprequests_poco_complete FALSE)
+            endif()
+        endforeach()
     endif()
+    set(CPPREQUESTS_HAS_POCO ${_cpprequests_poco_complete})
+    unset(_cpprequests_poco_complete)
+    unset(_target)
 endif()
 
 set(NLOHMANN_JSON_AVAILABLE FALSE)
 if(CPPREQUESTS_ENABLE_JSON)
-    find_package(nlohmann_json)
-    if(nlohmann_json_FOUND)
+    if(NOT TARGET nlohmann_json::nlohmann_json)
+        find_package(nlohmann_json CONFIG)
+    endif()
+    if(TARGET nlohmann_json::nlohmann_json)
         set(NLOHMANN_JSON_AVAILABLE TRUE)
     endif()
 endif()
@@ -118,13 +140,20 @@ target_include_directories(CppRequests_lib PUBLIC
 )
 target_link_libraries(CppRequests_lib PUBLIC CURL::libcurl)
 target_compile_options(CppRequests_lib PRIVATE ${CPPREQUESTS_WARN_FLAGS} ${CPPREQUESTS_SAN_COMPILE_FLAGS})
-target_link_options(CppRequests_lib PRIVATE ${CPPREQUESTS_SAN_LINK_FLAGS})
+# The sanitizer runtimes must be linked into whatever links an instrumented
+# libcpprequests (for a static archive, the final executable), so the flags
+# propagate to in-tree consumers. BUILD_INTERFACE keeps them out of the
+# installed package.
+if(CPPREQUESTS_SAN_LINK_FLAGS)
+    target_link_options(CppRequests_lib PUBLIC
+        "$<BUILD_INTERFACE:${CPPREQUESTS_SAN_LINK_FLAGS}>")
+endif()
 
 # The compiled sources only use libcurl: POCO is a usage requirement of the
 # header-only PocoHttpRequest backend, so a shared libcpprequests does not
 # depend on the POCO libraries itself.
 if(CPPREQUESTS_HAS_POCO)
-    target_link_libraries(CppRequests_lib INTERFACE ${Poco_LIBRARIES})
+    target_link_libraries(CppRequests_lib INTERFACE ${CPPREQUESTS_POCO_TARGETS})
     target_compile_definitions(CppRequests_lib INTERFACE CPPREQUESTS_HAS_POCO)
 endif()
 

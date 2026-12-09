@@ -15,7 +15,7 @@ Include [`include/CppRequests.hpp`](include/CppRequests.hpp):
 | C++ | C++20 | C++20 |
 | CMake | 3.18+ | 3.28+ to build, 3.28.4+ to import ([details](docs/modules.md#requirements)) |
 | Compilers | Any C++20 compiler (validated: GCC 13, 14; Clang 18, 20, 23) | Clang 16+ (validated 18, 20, 23), GCC 14+ with [limitations](docs/modules.md#gcc-14-limitations) |
-| Dependencies | libcurl (required), POCO (optional: Foundation, Net, NetSSL, Crypto, JSON), nlohmann/json (optional) | same |
+| Dependencies | libcurl 7.85+ (required), POCO (optional: Foundation, Net, NetSSL, Crypto, JSON), nlohmann/json (optional) | same |
 
 On Debian/Ubuntu: `apt install libcurl4-openssl-dev nlohmann-json3-dev libpoco-dev`.
 
