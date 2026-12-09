@@ -36,7 +36,7 @@ target_compile_definitions(consumer PRIVATE
 enable_testing()
 add_test(NAME find_package.consumer COMMAND consumer)
 
-if(cpprequests_HAS_POCO)
+if(cpprequests_HAS_POCO AND NOT CONSUMER_SKIP_POCO)
     add_executable(consumer_poco main.cpp)
     target_include_directories(consumer_poco PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../common")
     target_link_libraries(consumer_poco PRIVATE cpprequests::cpprequests)

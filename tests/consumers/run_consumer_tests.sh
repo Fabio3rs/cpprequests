@@ -9,6 +9,9 @@
 #   --source-tree DIR   fail if any consumer command line references DIR
 #   --cxx COMPILER      C++ compiler (default: $CXX or c++)
 #   --modules           also build the C++ module consumers
+#   --skip-poco         do not build the POCO consumers (e.g. Clang with the
+#                       POCO 1.11 headers of Ubuntu 24.04, whose unqualified
+#                       format() call is ambiguous with C++20 std::format)
 #   --expect-poco 0|1, --expect-json 0|1, --expect-shared 0|1,
 #   --expect-modules 0|1  assert the installed variant
 #
@@ -17,7 +20,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-prefix="" work="" source_tree="" cxx="${CXX:-c++}" modules=0
+prefix="" work="" source_tree="" cxx="${CXX:-c++}" modules=0 skip_poco=OFF
 cmake_expect=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -26,6 +29,7 @@ while [[ $# -gt 0 ]]; do
         --source-tree) source_tree="$(cd "$2" && pwd)"; shift 2 ;;
         --cxx) cxx="$2"; shift 2 ;;
         --modules) modules=1; shift ;;
+        --skip-poco) skip_poco=ON; shift ;;
         --expect-poco) cmake_expect+=("-DEXPECT_POCO=$2"); shift 2 ;;
         --expect-json) cmake_expect+=("-DEXPECT_JSON=$2"); shift 2 ;;
         --expect-shared) cmake_expect+=("-DEXPECT_SHARED=$2"); shift 2 ;;
@@ -65,7 +69,7 @@ check_no_source_tree() {
 step "find_package consumer ($cxx)"
 cmake -S "$work/src/find_package" -B "$work/find_package" "${generator[@]}" \
     -DCMAKE_CXX_COMPILER="$cxx" -DCMAKE_PREFIX_PATH="$prefix" \
-    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "${cmake_expect[@]}"
+    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCONSUMER_SKIP_POCO=$skip_poco "${cmake_expect[@]}"
 cmake --build "$work/find_package"
 ctest --test-dir "$work/find_package" --output-on-failure
 check_no_source_tree "$work/find_package/compile_commands.json"
@@ -77,7 +81,9 @@ check_no_source_tree <(echo "$pc_flags")
 # shellcheck disable=SC2086
 "$cxx" -std=c++20 "$work/src/pkgconfig/main.cpp" -o "$work/pkgconfig_consumer" $pc_flags
 "$work/pkgconfig_consumer"
-if [[ "$(pkg-config --variable=has_poco cpprequests)" == yes ]]; then
+if [[ "$skip_poco" == ON ]]; then
+    echo "POCO consumers skipped (--skip-poco)"
+elif [[ "$(pkg-config --variable=has_poco cpprequests)" == yes ]]; then
     pc_flags=$(pkg-config --cflags --libs cpprequests-poco)
     # shellcheck disable=SC2086
     "$cxx" -std=c++20 -DPREFER_POCO "$work/src/pkgconfig/main.cpp" \
@@ -89,13 +95,53 @@ elif pkg-config --exists cpprequests-poco; then
 fi
 
 if [[ "$modules" == 1 ]]; then
+    # Without CMake: compile the installed interface named by pkg-config,
+    # import it, and link only `pkg-config --libs` (never the
+    # libcpprequests-modules*.a objects, which would duplicate the
+    # module initializer of our own interface object).
+    step "pkg-config module consumer ($cxx)"
+    [[ "$(pkg-config --variable=has_modules cpprequests)" == yes ]] ||
+        { echo "has_modules is not yes" >&2; exit 1; }
+    iface="$(pkg-config --variable=cxx_module_cpprequests cpprequests)"
+    manifest="$(pkg-config --variable=cxx_modules_manifest cpprequests)"
+    [[ -f "$iface" && -f "$manifest" ]] || { echo "module files missing" >&2; exit 1; }
+    has_json=0
+    [[ "$(pkg-config --variable=has_json cpprequests)" == yes ]] && has_json=1
+    pcm_dir="$work/pc_modules"
+    rm -rf "$pcm_dir" && mkdir -p "$pcm_dir"
+    # shellcheck disable=SC2046
+    if "$cxx" --version | grep -qi clang; then
+        "$cxx" -std=c++20 $(pkg-config --cflags cpprequests) -x c++-module \
+            --precompile "$iface" -o "$pcm_dir/cpprequests.pcm"
+        "$cxx" -std=c++20 -c "$pcm_dir/cpprequests.pcm" -o "$pcm_dir/cpprequests_iface.o"
+        "$cxx" -std=c++20 -fmodule-file=cpprequests="$pcm_dir/cpprequests.pcm" \
+            -DCONSUMER_USES_MODULES -DCONSUMER_HAS_JSON=$has_json -I"$work/src/common" \
+            -c "$work/src/modules/import_only.cpp" -o "$pcm_dir/import_only.o"
+    else
+        (cd "$pcm_dir" &&
+            "$cxx" -std=c++20 -fmodules-ts $(pkg-config --cflags cpprequests) \
+                -x c++ -c "$iface" -o cpprequests_iface.o &&
+            "$cxx" -std=c++20 -fmodules-ts -DCONSUMER_USES_MODULES \
+                -DCONSUMER_HAS_JSON=$has_json -I"$work/src/common" \
+                -c "$work/src/modules/import_only.cpp" -o import_only.o)
+    fi
+    # shellcheck disable=SC2046
+    "$cxx" "$pcm_dir/import_only.o" "$pcm_dir/cpprequests_iface.o" \
+        $(pkg-config --libs cpprequests) -o "$pcm_dir/import_only"
+    "$pcm_dir/import_only"
+
+    cmake_version="$(cmake --version | sed -n 's/^cmake version \([0-9.]*\).*/\1/p')"
+    if printf '%s\n3.28.3\n' "$cmake_version" | sort -V -C; then
+        echo "CMake $cmake_version < 3.28.4: CMake module consumers skipped (see README)"
+    else
     step "C++ module consumers ($cxx)"
     cmake -S "$work/src/modules" -B "$work/modules" -G Ninja \
         -DCMAKE_CXX_COMPILER="$cxx" -DCMAKE_PREFIX_PATH="$prefix" \
-        -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+        -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCONSUMER_SKIP_POCO=$skip_poco
     cmake --build "$work/modules"
     ctest --test-dir "$work/modules" --output-on-failure
     check_no_source_tree "$work/modules/compile_commands.json"
+    fi
 fi
 
 step "all consumers passed (work dir: $work)"

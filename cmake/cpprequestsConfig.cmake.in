@@ -6,7 +6,7 @@
 #   cpprequests::cpprequests  conventional library (headers + libcpprequests)
 #   cpprequests::modules      C++20 named module `cpprequests`; only when the
 #                             installed variant was built with modules and
-#                             CMake >= 3.28 (component `modules`)
+#                             CMake >= 3.28.4 (component `modules`)
 #   cpprequests::modules_poco C++20 named module `cpprequests.poco`, when
 #                             also built with POCO (component `modules_poco`)
 #
@@ -41,9 +41,11 @@ set(cpprequests_modules_poco_FOUND FALSE)
 
 if(cpprequests_HAS_MODULES)
     set_and_check(cpprequests_MODULES_MANIFEST "@PACKAGE_CPPREQUESTS_MODULES_MANIFEST_INSTALL_PATH@")
-    # Imported CXX_MODULES file sets need CMake 3.28; older CMake keeps using
+    # Imported CXX_MODULES file sets need CMake 3.28.4: 3.28.0-3.28.3 omit the
+    # transitive usage requirements when building the BMI and emit duplicate
+    # rules when several targets import the module. Older CMake keeps using
     # the conventional target only.
-    if(NOT CMAKE_VERSION VERSION_LESS 3.28 AND
+    if(NOT CMAKE_VERSION VERSION_LESS 3.28.4 AND
        EXISTS "${CMAKE_CURRENT_LIST_DIR}/cpprequestsModulesTargets.cmake")
         include("${CMAKE_CURRENT_LIST_DIR}/cpprequestsModulesTargets.cmake")
         set(cpprequests_modules_FOUND TRUE)
@@ -68,7 +70,7 @@ if(cpprequests_HAS_MODULES)
     elseif("modules" IN_LIST cpprequests_FIND_COMPONENTS OR
            "modules_poco" IN_LIST cpprequests_FIND_COMPONENTS)
         set(cpprequests_modules_NOT_FOUND_MESSAGE
-            "cpprequests::modules requires CMake 3.28 or newer (running ${CMAKE_VERSION})")
+            "cpprequests::modules requires CMake 3.28.4 or newer (running ${CMAKE_VERSION})")
     endif()
 elseif("modules" IN_LIST cpprequests_FIND_COMPONENTS)
     set(cpprequests_modules_NOT_FOUND_MESSAGE

@@ -38,7 +38,7 @@ if(NOT (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERS
 endif()
 
 # 4. The POCO backend module, imported together with `cpprequests`.
-if(TARGET cpprequests::modules_poco)
+if(TARGET cpprequests::modules_poco AND NOT CONSUMER_SKIP_POCO)
     add_executable(poco_module poco_module.cpp)
     target_link_libraries(poco_module PRIVATE cpprequests::modules_poco)
     add_test(NAME modules.poco COMMAND poco_module)
