@@ -19,6 +19,14 @@
         }                                                                      \
     } while (0)
 
+// GCC 14 cannot see explicit deduction guides through `import` and cannot
+// use Memory as a nested-name-specifier there; module consumers built with it
+// spell those two constructs explicitly (README, "C++ modules").
+#if defined(CONSUMER_USES_MODULES) && defined(__GNUC__) &&                     \
+    !defined(__clang__) && __GNUC__ < 15
+#define CONSUMER_GCC14_MODULE_LIMITS 1
+#endif
+
 // Requires: HttpRequest/RequestArgs (or Curl*), SseParser, HttpStatus, ...
 // declared by the includer before this function template is instantiated.
 template <class Client> int run_api_smoke(std::string_view label) {
@@ -42,10 +50,16 @@ template <class Client> int run_api_smoke(std::string_view label) {
     CONSUMER_CHECK(events == 1);
 
     // Class template argument deduction and constrained constructors.
+#ifndef CONSUMER_GCC14_MODULE_LIMITS
     RawData raw{"abc", MediaType::TEXT};
-    CONSUMER_CHECK(raw.body.size() == 3);
     Multipart multipart{Field{"a", "b"},
                         Memory::from("m", std::string("xyz"), "m.bin")};
+#else
+    RawData<std::string> raw{"abc", MediaType::TEXT};
+    Multipart multipart{Field{"a", "b"},
+                        Memory{"m", {'x', 'y', 'z'}, "m.bin", {}}};
+#endif
+    CONSUMER_CHECK(raw.body.size() == 3);
     (void)multipart;
 
     Client client;
